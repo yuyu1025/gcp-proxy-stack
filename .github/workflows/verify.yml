@@ -1,0 +1,33 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 脚本语法
+        run: |
+          for f in gcp-proxy/*.sh; do bash -n "$f" && echo "ok  $f"; done
+          python3 -m py_compile gcp-proxy/make-link.py cf-proxy-worker/watch.py
+          echo "python ok"
+
+      - name: 明文凭据扫描
+        run: |
+          # 只看已跟踪文件；config.example.sh 里的全零 UUID 是占位符，排除掉
+          if git grep -nE \
+              '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|BEGIN [A-Z ]*PRIVATE KEY|token=[0-9a-f]{8}-[0-9a-f]{4}' \
+              -- . ':(exclude).github' \
+             | grep -v '00000000-0000-4000-8000-000000000000'; then
+            echo "::error::仓库里出现了疑似明文凭据，见上面几行"
+            exit 1
+          fi
+          echo "没有发现明文凭据"

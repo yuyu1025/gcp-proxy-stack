@@ -1,0 +1,135 @@
+# GCP 节点控制台（Cloudflare Worker）
+
+一个单文件 Cloudflare Worker，把三台 GCP 代理机（TW / JP / SG）包成「订阅 + 面板」：
+
+- **订阅下发**：固定 6 个入口（三个地区 × 固定名 / 剩余流量名），换地区**不用重新导入订阅**。
+- **流量统计**：节点每 5 分钟上报本月累计出向字节，面板显示「三地合计已用 / 剩余」以及每个地区各自的 200 GB 额度，订阅里的节点名也带该地区剩余流量。
+- **滚动切换**：面板点一下 → 先拉起目标机，收到「就绪」回报后再关旧机，切换期间两台同时在跑，客户端不断线。
+
+线上地址：<https://gcp.example.com/>（首次用 `?k=<DASH_KEY>` 进入，会写 30 天 cookie）
+
+## 订阅结构
+
+```
+台湾-台北             ← 固定名，供代理链/规则引用，永不改名
+台湾-剩余 199.9GB     ← 同一个 host，名字里带「台湾」自己的剩余额度
+日本-东京
+日本-剩余 199.9GB
+新加坡
+新加坡-剩余 199.9GB
+```
+
+两条指向同一台机器、同一套 UUID/Reality 参数，只是显示名不同：要稳的引用固定名，要看流量看带数字的那条。
+
+额度按**地区**各算一份 200 GB（合计 600 GB）：`台湾-剩余` 只减台湾自己的用量，日本、新加坡同理，每次拉订阅时重算。
+`subscription-userinfo` 头给的是三地合计（used / 600 GB），客户端顶部的流量条按合计显示。
+
+> 口径说明：GCP 定价页把 Standard 层级这项写作「账号级合计前 200 GB 免费」，官方措辞与我们的按区计量不完全一致。按区展示是为了「在客户端一眼看出哪个地区快用完」；即使真按合计结算，超出部分 $0.11/GB，前期流量小，差额可以忽略。
+
+## 路由
+
+| 路径 | 认证 | 说明 |
+|---|---|---|
+| `GET /` | `k` 参数或 `pk` cookie | 控制台页面 |
+| `GET /api/state` | 同上 | 状态 + 流量 JSON；`?force=1` 跳过 12 秒缓存；返回 `switching` 表示切换进行中 |
+| `POST /api/power` | 同上 | `{"node":"tw"\|"jp"\|"sg"\|"off"}`，滚动切换 / 全关 |
+| `GET /sub/<SUB_TOKEN>` | 路径 token | 订阅，base64；`?target=clash` 出 Clash YAML |
+| `POST /api/report` | `Bearer <REPORT_TOKEN>` | 节点上报流量 `{"node","month","bytes"}`，按月取最大值 |
+| `POST /api/ready` | `Bearer <REPORT_TOKEN>` | 节点开机完成回报，切换编排据此收尾 |
+| `GET /agent.sh` | 无 | 节点侧上报器安装脚本（不含密钥，token 从实例 metadata 读） |
+| `GET /healthz` | 无 | 健康检查 |
+
+订阅响应带 `subscription-userinfo` 头（`download/total/expire`）。
+
+## 切换编排
+
+```
+POST /api/power {node:"jp"}
+  ├─ KV want = {node:"jp", since, done:0}
+  └─ 立即 start jp（不动 tw）
+       ├─ jp 开机脚本跑完 → POST /api/ready → KV ready:jp = now
+       └─ reconcile：jp RUNNING 且 ready ≥ since → stop tw → want.done
+```
+
+- `reconcile` 三条触发路径：cron（每分钟）、`/api/state`（面板轮询时顺带推一把）、`POST /api/reconcile`（手动）。
+- 目标机 150 秒内没回报就绪，按超时兜底收尾，避免旧机一直计费。
+- 目标机已经 RUNNING 时直接收尾，不需要等。
+
+## 组件
+
+```
+浏览器 ──▶ gcp.example.com (Worker)
+                │  ├─ KV: traffic:YYYY-MM / want / ready:<node>
+                │  ├─ Compute API (SA JWT) → start/stop 三台 VM
+                │  ├─ cron * * * * * → reconcile
+                │  └─ /sub/<token> → 客户端订阅
+节点 VM ──▶ /api/report（5 分钟）+ /api/ready（开机完成）
+```
+
+- `wrangler.toml`：KV 绑定 `STATE`、`GCP_PROJECT`、`QUOTA_GIB`、cron、自定义域 `gcp.example.com`
+- `src/index.js`：路由、订阅生成、流量存取、切换编排
+- `src/gcp.js`：服务账号 JWT（RS256，WebCrypto）→ OAuth token → Compute API
+- `src/ui.js`：面板 HTML（内联 CSS/JS，无外部依赖）
+- `src/agent.js`：`/agent.sh` 下发的安装脚本
+
+## 密钥
+
+| 名称 | 用途 |
+|---|---|
+| `DASH_KEY` | 面板访问口令 |
+| `SUB_TOKEN` | 订阅路径 token |
+| `REPORT_TOKEN` | 上报与就绪回报鉴权；同时写进三台实例的 `report-token` metadata |
+| `GCP_SA_EMAIL` / `GCP_SA_KEY` | 服务账号与 PKCS#8 私钥 |
+| `VLESS_UUID` / `VLESS_PBK` / `VLESS_SID` | 拼订阅链接用的节点凭据（`VLESS_SNI` 不敏感，放 `[vars]`） |
+
+节点凭据不写进代码：`src/index.js` 里 `creds(env)` 从上面三个 secret 读，缺任意一个时 `/sub/` 直接返回 503，不会生成半截链接。
+
+服务账号 `cf-proxy-panel@<gcp-project-id>.iam.gserviceaccount.com`，只绑项目自定义角色 `proxyPowerSwitch`，权限仅 `compute.instances.get|start|stop`。
+
+轮换：
+
+```bash
+cd cf-proxy-worker
+printf '%s' 'new-key' | npx wrangler secret put DASH_KEY
+printf '%s' '<uuid>' | npx wrangler secret put VLESS_UUID   # 换节点凭据记得三个一起换
+# 换 REPORT_TOKEN 后要同步更新三台实例 metadata 并重跑 /agent.sh
+```
+
+## 部署
+
+```bash
+cd cf-proxy-worker
+CLOUDFLARE_ACCOUNT_ID=<cloudflare-account-id> npx wrangler@latest deploy
+```
+
+KV 命名空间 `STATE` = `<kv-namespace-id>`。
+
+## 节点侧
+
+`startup-script.sh` 第 5、6 段会自动执行：
+
+```bash
+curl -fsSL https://gcp.example.com/agent.sh | bash   # 流量上报器
+# 末尾读 report-token metadata → POST /api/ready
+```
+
+手工装/重装（任意节点）：
+
+```bash
+gcloud compute ssh gcp-tw-proxy --zone=asia-east1-b --tunnel-through-iap \
+  --command="curl -fsSL https://gcp.example.com/agent.sh | sudo bash"
+```
+
+上报逻辑：读 `/sys/class/net/<if>/statistics/tx_bytes`，用 `/var/lib/proxy-traffic/counter`（`月 累计 上次读数`）处理重启归零，跨月清零。Worker 按月存 `traffic:2026-11`，只接受更大的值，节点重装不会把数字打回去。
+
+## 已知取舍
+
+- 统计的是网卡出向字节，含系统更新、DNS、上报本身（每月几十 MB 量级）；GCP 账单里的「Network Standard Data Transfer Out」才是权威值。
+- 免费额度在面板/订阅里按**地区各 200 GB（合计 600 GB）**计量；GCP 官方措辞是账号级合计，见上面「口径说明」。
+- 订阅里始终有 6 条，**关机的地区也在**——选中一台没开的机器会连不上，需要先在面板点「切换到这里」。这是「订阅永不需要重导入」的代价：VLESS 是客户端直连 VM，没有常驻入口能在连接那一刻把机器唤醒。
+- 切换时两台重叠约 1–2 分钟，多花不到 ¥0.05。
+- `?all=1` 已废弃（现在本来就是全部），老客户端带着也不影响。
+
+## 调试
+
+`/api/state` 里的 `cron` 字段：`last` 是最近一次 cron 执行时间，`err` 是最近一次编排异常（正常为空串）。

@@ -1,0 +1,28 @@
+name = "gcp-proxy-panel"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+account_id = "<cloudflare-account-id>"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["* * * * *"]
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "<kv-namespace-id>"
+
+[vars]
+GCP_PROJECT = "<gcp-project-id>"
+QUOTA_GIB = "200"
+VLESS_SNI = "www.apple.com"
+# 节点凭据不进仓库，用 secret 管理：
+#   npx wrangler secret put VLESS_UUID
+#   npx wrangler secret put VLESS_PBK
+#   npx wrangler secret put VLESS_SID
+
+[[routes]]
+pattern = "gcp.example.com"
+custom_domain = true

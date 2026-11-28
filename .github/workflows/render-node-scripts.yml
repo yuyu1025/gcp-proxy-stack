@@ -1,0 +1,36 @@
+name: render-node-scripts
+
+# 手动触发：用仓库 Secrets 里的节点凭据把模板渲染成可直接上传的脚本，作为 artifact 下载。
+# 换机器 / config.sh 丢了的时候用这个恢复。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 渲染脚本
+        env:
+          UUID: ${{ secrets.NODE_UUID }}
+          PRIV_KEY: ${{ secrets.NODE_REALITY_PRIVATE_KEY }}
+          PBK: ${{ secrets.NODE_REALITY_PUBLIC_KEY }}
+          SHORT_ID: ${{ secrets.NODE_REALITY_SHORT_ID }}
+          SNI: ${{ vars.NODE_SNI || 'www.apple.com' }}
+        run: |
+          cd gcp-proxy
+          bash render.sh
+          echo "行数：$(wc -l < startup-script.sh) / $(wc -l < test-node.sh)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-scripts
+          path: |
+            gcp-proxy/startup-script.sh
+            gcp-proxy/test-node.sh
+          retention-days: 7
