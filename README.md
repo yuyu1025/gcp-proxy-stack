@@ -10,6 +10,8 @@
 
 [核心特性](#核心特性) · [架构总览](#架构总览) · [快速开始](#快速开始) · [日常使用](#日常使用) · [安全与成本](#密钥安全与成本速览) · [运维排障](#运维排障与-ci)
 
+![GCP 节点控制台](docs/assets/panel-dashboard.png)
+
 ---
 
 ## 为什么做这个项目
@@ -244,6 +246,10 @@ Fork 后在仓库 `Settings → Secrets and variables → Actions` 配置以下�
 | **三台全开** | 三台算力 + 三个活跃 IPv4 + 磁盘 | **约 $17+ / 月** |
 
 配合 `$10/月` 赠金且流量在免费额度内时，净自费约 **`$0–1/月`**。强烈建议在 GCP Billing 设置毛支出与净支出双预算告警。
+
+> **赠金领取入口**：Google AI Pro / Google Developer Program 会员可在 [developers.google.com/program/my-benefits](https://developers.google.com/program/my-benefits) 领取并绑定每月 Cloud 赠金（按结算币种显示等值约 `$10 USD/月`）：
+
+![Google Developer Program 每月 Cloud 赠金](docs/assets/gcp-monthly-credit.png)
 
 > **流量口径提示**：面板与订阅按「每区 200 GB、三区合计 600 GB」展示便于分区域观察；GCP 官方定价页对 Standard 免费出网的表述为「账号级每月前 200 GiB 免费」，超出约 `$0.11/GiB`，以实际账单为准。
 
