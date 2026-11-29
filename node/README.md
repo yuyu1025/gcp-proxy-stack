@@ -57,7 +57,7 @@ $10 赠金覆盖后自费 ≈ $0–1/月。超出部分主要来自两个风险�
 ## 4. 日常使用
 
 ```bash
-cd ~/WorkBuddy/oracle-cloud/node
+cd ~/WorkBuddy/gcp-proxy-stack/node
 ./node.sh status     # 看三台状态
 ./node.sh tw         # 只开台湾（自动关另两台），并输出新链接 + 二维码
 ./node.sh jp         # 切东京

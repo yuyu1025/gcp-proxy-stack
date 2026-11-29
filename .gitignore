@@ -1,12 +1,3 @@
-# 这个工作目录里还堆着别的项目（ipa、rclone、aria2 等），只把代理栈纳入版本控制
-/*
-!/.gitignore
-!/.github/
-!/README.md
-!/setup.sh
-!/node/
-!/worker/
-
 # 真实部署配置：账号 ID / KV ID / 自定义域都在里面，只留模板入库
 /worker/wrangler.toml
 /worker/wrangler.toml.bak*
@@ -20,6 +11,9 @@
 
 # make-link.py 生成的二维码，里面就是带凭据的链接
 /node/*.png
+
+# 工具本地数据（工作台记忆等）
+.workbuddy/
 
 # 依赖与本地缓存
 node_modules/
