@@ -216,11 +216,13 @@ else
   run gcloud iam service-accounts create "$SA_NAME" --project="$GCP_PROJECT" --display-name="CF proxy panel" --quiet
 fi
 if gcloud iam roles describe proxyPowerSwitch --project="$GCP_PROJECT" >/dev/null 2>&1; then
-  info "自定义角色已存在"
+  info "自定义角色已存在 → 确保包含 compute.instances.reset 权限"
+  run gcloud iam roles update proxyPowerSwitch --project="$GCP_PROJECT" \
+    --add-permissions=compute.instances.reset --quiet >/dev/null 2>&1 || true
 else
   run gcloud iam roles create proxyPowerSwitch --project="$GCP_PROJECT" --title="Proxy power switch" \
-    --description="仅允许查看/开机/关机，供面板 Worker 使用" \
-    --permissions=compute.instances.get,compute.instances.start,compute.instances.stop --quiet
+    --description="仅允许查看/开机/关机/重启，供面板 Worker 使用" \
+    --permissions=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.reset --quiet
 fi
 run gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --member="serviceAccount:$SA_EMAIL" --role="projects/$GCP_PROJECT/roles/proxyPowerSwitch" --condition=None --quiet

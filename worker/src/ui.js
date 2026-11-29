@@ -159,7 +159,7 @@ function card(n, quota) {
     </article>`;
 }
 
-export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
+export function renderPage(state, { auth = {} } = {}) {
   const sec = state.secrets || { nodes: {}, sub: {} };
   const subMeta = sec.sub || {};
   const genCells = state.nodes
@@ -189,12 +189,6 @@ export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
   const subPlaceholder = subMeta.issued
     ? "已使用 MASTER_KEY 加密存库，点击「获取订阅链接」解密显示"
     : "尚未签发订阅 Token，点击「首次签发并获取」生成并加密存库";
-  const rotUrlBlock = rotateUrl
-    ? `<div class="subrow">
-      <input id="roturl" readonly value="${esc(rotateUrl)}">
-      <button class="btn ghost" id="copyrot">复制轮换链接</button>
-    </div>`
-    : "";
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -249,11 +243,11 @@ export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
       <button class="btn ghost" id="copysub" disabled>复制</button>
       <button class="btn ghost" id="copyclash" disabled>复制 Clash</button>
       <a id="import" href="#" aria-disabled="true" style="opacity:.5">导入 Shadowrocket</a>
-      <button class="btn ghost" id="resetsub" style="color:#fb7185;border-color:rgba(251,113,133,.3)">重置 Token</button>
+      <button class="btn ghost" id="resetsub" style="color:#fb7185;border-color:rgba(251,113,133,.3)">轮换订阅</button>
     </div>
     <p class="tip">
       订阅 Token 采用<b>首次获取时签发</b>并用 Worker Secret <code>MASTER_KEY</code>（AES-256-GCM）加密存储于 KV <code>sec:sub:v1</code>，不随页面 HTML 明文下发。
-      如需吊销已泄露的订阅地址，点右侧「重置 Token」立即失效旧链接。
+      点击右侧<b>「轮换订阅」</b>会统一执行：签发新订阅链接（旧链接立即作废）+ 全部节点排入新 UUID / short_id / REALITY 密钥 + 自动重启当前运行中的节点触发密钥立即更新。
     </p>
     <p class="tip">
       订阅固定包含 ${state.nodes.length * 2} 个入口：每个地区各有「固定名」和「剩余流量名」两条，指向同一台机器。切地区只需要在面板点一下，
@@ -270,7 +264,7 @@ export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
   </section>
 
   <section class="subbox" style="margin-top:16px">
-    <h2>密钥库与轮换</h2>
+    <h2>密钥库状态</h2>
     <div class="banner err" id="sec-broken"${sec.broken ? "" : " hidden"}>${esc(sec.broken)}</div>
     <div class="chips" id="sec-chips">
       ${chip("enc", Boolean(sec.encrypted), sec.encrypted ? "加密密钥库已启用" : "密钥库未启用")}
@@ -280,16 +274,12 @@ export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
       ${chip("duck", Boolean(sec.duck), sec.duck ? "DuckDNS 由面板维护" : "DuckDNS 未接管")}
     </div>
     <div class="genrow" id="genrow">${genCells}</div>
-    ${rotUrlBlock}
     <div class="acts" style="margin-top:12px">
-      <button class="btn primary" id="rotlive">轮换运行中的节点</button>
-      <button class="btn" id="rotall">全部节点排入轮换</button>
       <button class="btn ghost" id="syncdns">立即同步 DuckDNS</button>
     </div>
     <p class="tip">
       节点凭据（UUID、short_id、Reality 公钥）与订阅 Token 均以 AES-256-GCM 加密存在 KV 里，主密钥只在 Worker secret 中。
-      Reality <b>私钥只存在于节点本地</b>，面板拿不到，因此轮换 = 节点自己重生成密钥对再把公钥报上来。
-      轮换后节点 60 秒内自动生效，订阅内容随之切换 —— <b>订阅地址不变，但客户端要刷新一次订阅</b>。
+      Reality <b>私钥只存在于节点本地</b>，面板拿不到。所有密钥统一由上方<b>「轮换订阅」</b>触发更新：当前运行中的节点会自动重启并立即重生密钥对回报公钥，冷备节点将在下次开机时自动应用新密钥。
     </p>
     <details class="adv">
       <summary>写入 GCP 服务账号 / DuckDNS token（加密存进 KV，不再用 Worker secret）</summary>
@@ -301,7 +291,7 @@ export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
         <textarea id="sajson" rows="4" placeholder='粘贴 GCP 服务账号 JSON（含 client_email 与 private_key）'></textarea>
         <button class="btn ghost" id="savegcp">保存</button>
       </div>
-      <p class="tip">服务账号只需要自定义角色里的 <code>compute.instances.get / start / stop</code> 权限。</p>
+      <p class="tip">服务账号只需要自定义角色里的 <code>compute.instances.get / start / stop / reset</code> 权限。</p>
     </details>
   </section>
 </div>
@@ -534,7 +524,7 @@ async function power(id){
 }
 
 async function fetchSubToken(rotate){
-  if(rotate && !confirm('重置订阅 Token？\\n\\n旧订阅地址会立即失效，客户端需要重新导入新地址。')) return;
+  if(rotate && !confirm('轮换订阅？\\n\\n将同时执行：\\n1. 签发新订阅链接并立即作废旧链接\\n2. 全部节点排入新 UUID / short_id / REALITY 密钥\\n3. 自动重启当前运行中的节点以立即触发密钥更新\\n\\n完成后请重新导入新订阅地址。')) return;
   var btn = document.getElementById(rotate ? 'resetsub' : 'fetchsub');
   if(btn) btn.disabled = true;
   try {
@@ -545,13 +535,24 @@ async function fetchSubToken(rotate){
     var d = await r.json();
     if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     applySubUrl(d.url, d.clashUrl);
-    if(rotate) toast('已重置并加密存库，旧订阅链接已失效');
-    else if(d.created) toast('首次签发完成，订阅 Token 已 AES-GCM 加密存库');
-    else if(d.migrated) toast('已将旧订阅 Token 加密迁入 KV');
-    else toast('已解密获取订阅地址');
-    refresh(false);
+    if(rotate){
+      var rst = (d.restarted && d.restarted.length) ? ('，已重启节点：' + d.restarted.join('、')) : '';
+      var warn = (d.restartErrors && d.restartErrors.length) ? ('（重启告警：' + d.restartErrors[0] + '）') : '';
+      toast('订阅与全部节点密钥已轮换' + rst + warn);
+      refresh(true);
+      pollFast();
+    } else if(d.created) {
+      toast('首次签发完成，订阅 Token 已 AES-GCM 加密存库');
+      refresh(false);
+    } else if(d.migrated) {
+      toast('已将旧订阅 Token 加密迁入 KV');
+      refresh(false);
+    } else {
+      toast('已解密获取订阅地址');
+      refresh(false);
+    }
   } catch(e){
-    toast('获取订阅 Token 失败：' + e.message);
+    toast((rotate ? '轮换订阅失败：' : '获取订阅 Token 失败：') + e.message);
   } finally {
     if(btn) btn.disabled = false;
   }
@@ -592,29 +593,6 @@ document.getElementById('import').addEventListener('click', function(e){
   location.href = 'shadowrocket://add/sub://' + b64 + '?remark=GCP-Proxy';
 });
 
-async function rotate(ids, label){
-  if(!ids.length){ toast('没有运行中的节点'); return; }
-  if(!confirm('轮换 ' + label + ' 的 UUID 与 Reality 密钥？\\n\\n节点约 60 秒内自动生效，之后客户端需要刷新订阅才能继续连接。')) return;
-  try {
-    var r = await fetch('/admin/api/rotate', {
-      method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({nodes: ids})
-    });
-    var d = await r.json();
-    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-    toast('已排入轮换：' + d.rotated.map(function(x){ return x.id + '→gen' + x.gen; }).join('、'));
-    refresh(true);
-    pollFast();
-  } catch(e){ toast('轮换失败：' + e.message); }
-}
-
-document.getElementById('rotlive').addEventListener('click', function(){
-  var ids = S.nodes.filter(function(n){ return n.status === 'RUNNING'; }).map(function(n){ return n.id; });
-  rotate(ids, '运行中的节点');
-});
-document.getElementById('rotall').addEventListener('click', function(){
-  rotate(S.nodes.map(function(n){ return n.id; }), '全部节点');
-});
 document.getElementById('syncdns').addEventListener('click', async function(){
   var btn = document.getElementById('syncdns');
   btn.disabled = true;
@@ -627,12 +605,6 @@ document.getElementById('syncdns').addEventListener('click', async function(){
   } catch(e){ toast('同步失败：' + e.message); }
   finally { btn.disabled = false; }
 });
-var copyrotBtn = document.getElementById('copyrot');
-if(copyrotBtn){
-  copyrotBtn.addEventListener('click', function(){
-    copy(document.getElementById('roturl').value, '轮换链接已复制');
-  });
-}
 document.getElementById('saveduck').addEventListener('click', async function(){
   var t = document.getElementById('ducktok').value.trim();
   if(!t){ toast('先填 token'); return; }

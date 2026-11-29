@@ -117,7 +117,6 @@ function getCookie(request, name) {
 const LEGACY_ADMIN_API = new Set([
   "/api/state",
   "/api/power",
-  "/api/rotate",
   "/api/dns",
   "/api/secret",
   "/api/reconcile",
@@ -661,54 +660,52 @@ async function handleNodeAck(request, env) {
   return json({ ok: true, node: id, gen: rec.gen });
 }
 
-// 轮换：给节点排一套新凭据（UUID + short_id），节点拿到后自己重生 Reality 密钥对
-// 若更换 MASTER_KEY 导致旧库解不开，执行轮换会用新 MASTER_KEY 重建 nodes 分区
-async function handleRotate(request, env, url) {
-  let body = {};
-  if (request.method === "POST") {
-    try {
-      body = await request.json();
-    } catch {}
-  }
-  if (!hasMasterKey(env)) {
-    return json({ ok: false, error: "缺少合法的 MASTER_KEY（先给 Worker 设置 32 字节 MASTER_KEY）" }, 503);
-  }
-
-  const nodes = nodesOf(env);
-  const store = await loadStore(env, nodes);
+// 统一轮换所有节点凭据（UUID + short_id），仅由「轮换订阅」触发。
+// 若更换 MASTER_KEY 导致旧库解不开，会用新 MASTER_KEY 重建 nodes 分区。
+async function rotateAllNodes(env, store, nodes) {
   const rebuilding = !store.persistent;
-
-  const raw = body.nodes || url.searchParams.get("node") || "all";
-  const wanted = (Array.isArray(raw) ? raw : String(raw).split(","))
-    .map((s) => String(s).trim())
-    .filter(Boolean);
-  const all = rebuilding || wanted.includes("all") || !wanted.length;
-  const targets = (all ? nodes.map((n) => n.id) : wanted).filter((id) => store.nodes[id]);
-  if (!targets.length) return json({ ok: false, error: "没有匹配的节点" }, 400);
-
   const now = Date.now();
-  const rotated = [];
+  const rotatedNodes = [];
+  const targets = nodes.map((n) => n.id);
+
   for (const id of targets) {
-    if (rebuilding) {
+    if (rebuilding || !store.nodes[id]) {
       store.nodes[id] = { uuid: newUuid(), sid: newSid(), pbk: "", gen: 1, keyGen: 0, updatedAt: 0 };
-      rotated.push({ id, gen: 1, rebuilt: true });
+      rotatedNodes.push({ id, gen: 1, rebuilt: true });
     } else {
       const rec = store.nodes[id];
       const base = rec.next || rec;
       rec.next = { uuid: newUuid(), sid: newSid(), pbk: "", gen: Number(base.gen) + 1, at: now };
-      rotated.push({ id, gen: rec.next.gen });
+      rotatedNodes.push({ id, gen: rec.next.gen });
     }
   }
-  store.events = [...(store.events || []), { at: now, action: rebuilding ? "rebuild" : "rotate", nodes: targets }];
+  store.events = [...(store.events || []), { at: now, action: rebuilding ? "rebuild" : "rotate_sub", nodes: targets }];
   await saveStore(env, store, ["nodes"]);
+  return { rebuilding, rotatedNodes };
+}
 
-  return json({
-    ok: true,
-    rebuilt: rebuilding,
-    rotated,
-    note: "节点会在 60 秒内取到新凭据并回报公钥；回报后订阅自动切换，订阅地址不变",
-    panel: url.origin,
-  });
+// 重启当前运行中的 GCP 节点，触发开机脚本 / proxy-agent 立即拉取新凭据并重生 REALITY 密钥对
+async function restartRunningNodes(env, store, nodes) {
+  const sa = saOf(env, store);
+  if (!hasCredentials(sa)) {
+    return { restarted: [], restartErrors: ["未配置 GCP 服务账号，跳过重启当前节点（节点将在 60 秒内由定时任务拉取新凭据）"] };
+  }
+  const states = await Promise.all(nodes.map((n) => nodeStatus(env, store, n, true)));
+  const restarted = [];
+  const restartErrors = [];
+  await Promise.all(
+    nodes.map(async (n, i) => {
+      if (states[i].status !== "RUNNING") return;
+      try {
+        await instanceAction(env.GCP_PROJECT, sa, n, "reset");
+        statusCache.delete(n.id);
+        restarted.push(n.id);
+      } catch (err) {
+        restartErrors.push(`${n.id}: ${String((err && err.message) || err)}`);
+      }
+    })
+  );
+  return { restarted, restartErrors };
 }
 
 async function handleSecret(request, env) {
@@ -800,16 +797,35 @@ async function handleSubToken(request, env, url) {
 
   const res = await ensureSubToken(env, store, { rotate });
   const subUrl = `${url.origin}/sub/${res.token}`;
+
+  let rotatedNodes = [];
+  let rebuilt = false;
+  let restarted = [];
+  let restartErrors = [];
+
+  if (rotate) {
+    const rot = await rotateAllNodes(env, store, nodes);
+    rotatedNodes = rot.rotatedNodes;
+    rebuilt = rot.rebuilt;
+    const rst = await restartRunningNodes(env, store, nodes);
+    restarted = rst.restarted;
+    restartErrors = rst.restartErrors;
+  }
+
   return json({
     ok: true,
     issued: true,
     created: res.created,
     migrated: res.migrated,
     rotated: rotate,
+    rebuilt,
     token: res.token,
     issuedAt: res.issuedAt,
     url: subUrl,
     clashUrl: `${subUrl}?target=clash`,
+    rotatedNodes,
+    restarted,
+    restartErrors,
   });
 }
 
@@ -891,17 +907,6 @@ async function handleRequest(request, env, ctx) {
     return handlePower(request, env);
   }
 
-  if (adminPath === "/api/rotate" && (request.method === "POST" || request.method === "GET")) {
-    if (!authorizedMutation(request, env, url, auth)) {
-      const msg =
-        auth.mode === "access"
-          ? "Zero Trust 模式下仅允许同源 POST 调用 /admin/api/rotate"
-          : "GET 轮换必须在 URL 中显式提供 ?k=<DASH_KEY>，或改用 POST";
-      return json({ ok: false, error: msg }, 403);
-    }
-    return handleRotate(request, env, url);
-  }
-
   if (adminPath === "/api/dns" && (request.method === "POST" || request.method === "GET")) {
     if (!authorizedMutation(request, env, url, auth)) {
       const msg =
@@ -932,10 +937,8 @@ async function handleRequest(request, env, ctx) {
 
   if (adminPath === "/" && request.method === "GET") {
     const state = await buildState(env);
-    const rotateUrl =
-      auth.mode === "key" ? `${url.origin}/admin/api/rotate?k=${encodeURIComponent(env.DASH_KEY)}` : "";
     headers.set("content-type", "text/html; charset=utf-8");
-    return new Response(renderPage(state, { auth, rotateUrl }), { headers });
+    return new Response(renderPage(state, { auth }), { headers });
   }
 
   return new Response("not found", { status: 404 });

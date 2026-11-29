@@ -8,7 +8,7 @@
 - **方案演进**：在原方案基础上补齐生产可用性与自动化：
   1. **控制面与订阅面（Cloudflare Worker + KV）**：管理面板收敛在 `/admin/*`，由 **Cloudflare Zero Trust (Access)** 统一鉴权（Worker 内部同步做 WebCrypto RS256 JWT 验签）；订阅接口 `/sub/<token>` 提供固定 6 条入口（Base64 / Clash YAML），切换地区**无需重新导入订阅**。
   2. **无感滚动切区**：切区时先拉起目标实例，待其开机自检并回报 `/api/ready` 后再关闭旧机，重叠窗口内客户端不断线。
-  3. **零明文凭据、懒签发订阅 Token 与本地私钥**：节点凭据、订阅 Token（管理界面**首次获取时签发**，支持一键重置）及外部 Token 均以 AES-256-GCM 加密存 KV，主密钥仅存 Worker Secret；REALITY 私钥仅在节点本地生成保存（`600`），永不出节点，支持一键轮换并在 60 秒内自动生效。
+  3. **零明文凭据、统一订阅轮换与本地私钥**：节点凭据、订阅 Token（管理界面**首次获取时签发**）及外部 Token 均以 AES-256-GCM 加密存 KV，主密钥仅存 Worker Secret；REALITY 私钥仅在节点本地生成保存（`600`），永不出节点。点击「轮换订阅」会统一轮换订阅 Token + 全部节点凭据 + 自动重启当前运行节点触发立即生效。
   4. **全链路 AI Agent 交付**：配套 [skill/SKILL.md](skill/SKILL.md)，让 AI Agent 串联**浏览器自动化**（领赠金、开 GCP 结算与预算告警、申请 DuckDNS Token/子域）与 **CLI 工具链**（`gcloud`、`wrangler`、`cf`、`setup.sh`），配合断点账本一键完成从零开通、Zero Trust 配置到端到端验收。
 
 ## 架构总览
@@ -23,9 +23,8 @@
    客户端 / 节点 ───────▶│ Cloudflare Worker (控制面 + 订阅面)       │
                         │  ├ GET  /                302 → /admin/   │
                         │  ├ GET  /admin/          控制台 UI (ZT)  │
-                        │  ├ POST /admin/api/sub-token 懒签发/重置 │
+                        │  ├ POST /admin/api/sub-token 签发/统一轮换│
                         │  ├ POST /admin/api/power 滚动开关机      │
-                        │  ├ POST /admin/api/rotate 密钥轮换       │
                         │  ├ GET  /sub/<token>     订阅（6 条）    │
                         │  ├ GET  /api/node/config 下发目标代次    │
                         │  ├ POST /api/node/ack    接收节点公钥    │
@@ -35,7 +34,7 @@
                         │  KV (STATE)：AES-256-GCM 分区加密密钥库  │
                         │   (sec:nodes / sec:sub / sec:gcp / duck) │
                         └────────────────────┬─────────────────────┘
-                                             │ Compute API (SA JWT: get/start/stop)
+                                             │ Compute API (SA JWT: get/start/stop/reset)
                         ┌────────────────────┼────────────────────┐
                         ▼                    ▼                    ▼
                   gcp-tw-proxy         gcp-jp-proxy         gcp-sg-proxy
@@ -114,11 +113,11 @@ gcloud compute firewall-rules create proxy-443 --project="$GCP_PROJECT" \
 gcloud compute firewall-rules create proxy-ssh-iap --project="$GCP_PROJECT" \
   --direction=INGRESS --action=ALLOW --rules=tcp:22 --source-ranges=35.235.240.0/20
 
-# 创建仅含 get/start/stop 权限的自定义角色与服务账号
+# 创建仅含 get/start/stop/reset 权限的自定义角色与服务账号
 gcloud iam service-accounts create cf-proxy-panel --project="$GCP_PROJECT" --display-name="CF proxy panel"
 gcloud iam roles create proxyPowerSwitch --project="$GCP_PROJECT" \
   --title="Proxy power switch" \
-  --permissions=compute.instances.get,compute.instances.start,compute.instances.stop
+  --permissions=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.reset
 gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="projects/${GCP_PROJECT}/roles/proxyPowerSwitch" --condition=None
@@ -196,11 +195,11 @@ Fork 后在仓库 `Settings → Secrets and variables → Actions` 配置以下�
 
 1. **登录控制台**：访问 `https://<面板域名>/`（自动 `302` 跳到 `/admin/`），通过 Cloudflare Zero Trust（Email OTP / 已配 IdP）完成身份验证。
 2. **首次签发并导入订阅**（固定 6 条入口：每区「固定名」供规则引用 +「剩余流量名」实时查看额度）：
-   - 在控制台「订阅地址」栏点**「首次签发并获取」**，Worker 会生成随机 Token 并用 `MASTER_KEY` 加密存进 KV `sec:sub:v1`；随时可点「重置 Token」吊销旧链接。
+   - 在控制台「订阅地址」栏点**「首次签发并获取」**，Worker 会生成随机 Token 并用 `MASTER_KEY` 加密存进 KV `sec:sub:v1`。
    - Shadowrocket / v2rayN：`https://<面板域名>/sub/<token>`
    - Clash / Stash / Mihomo：`https://<面板域名>/sub/<token>?target=clash`（Clash UA 也会自动返回 YAML）
 3. **无感切区**：在面板点目标节点的「切换到这里」，待新机就绪自动关旧机；客户端直接切选对应地区，无需重导订阅（关机节点仍保留在订阅中，但需先在面板开机才能连上）。
-4. **一键轮换密钥**：在面板底部「密钥库与轮换」一键触发（或通过 Service Token 调用 `POST /admin/api/rotate`）；节点 60 秒内本地重生 REALITY 密钥对并回报公钥，客户端刷新一次订阅即可。
+4. **统一轮换订阅与密钥**：在面板「订阅地址」栏点**「轮换订阅」**（或通过 Service Token 调用 `POST /admin/api/sub-token` 传 `{"rotate":true}`），Worker 会同步作废旧订阅链接、为全部节点排入新凭据，并自动重启当前运行中的节点触发本地重生 REALITY 密钥对与回报公钥；随后在客户端导入新订阅地址即可。
 5. **本地 CLI 备用**：`./node/node.sh status | tw | jp | sg | off`（直接先关后开，日常建议以面板滚动切换为准）。
 
 ## 密钥安全与成本速览
@@ -211,9 +210,9 @@ Fork 后在仓库 `Settings → Secrets and variables → Actions` 配置以下�
 |---|---|---|
 | AES-256-GCM 主密钥 | Worker Secret `MASTER_KEY` | 唯一加密根密钥（32 字节 Base64 / 64 位 Hex），建议另行备份 |
 | 节点 UUID / `short_id` / REALITY 公钥 | KV `sec:nodes:v1`（密文） | 两阶段轮换提交；分区隔离（`nodes` / `sub` / `gcp` / `duck`）防覆盖 |
-| 订阅链接 Token | KV `sec:sub:v1`（密文） | **首次获取时懒签发**，不随 HTML SSR 下发，面板支持一键重置吊销 |
+| 订阅链接 Token | KV `sec:sub:v1`（密文） | **首次获取时懒签发**，不随 HTML SSR 下发；「轮换订阅」联动全部节点密钥一起换新 |
 | REALITY 私钥 | 仅节点 `/etc/sing-box/reality.key`（`600`） | **永不离开节点**，由 `sing-box generate reality-keypair` 本地生成 |
-| GCP 服务账号 / DuckDNS Token | KV `sec:gcp:v1`、`sec:duck:v1`（密文） | 面板粘贴入库；GCP SA 仅绑 `proxyPowerSwitch`（`get/start/stop`） |
+| GCP 服务账号 / DuckDNS Token | KV `sec:gcp:v1`、`sec:duck:v1`（密文） | 面板粘贴入库；GCP SA 仅绑 `proxyPowerSwitch`（`get/start/stop/reset`） |
 | 面板访问鉴权 | Cloudflare Zero Trust Access + Worker RS256 验签 | `<host>/admin/*` 单一 Access 应用保护；CLI 使用独立 Service Token |
 
 > 注意：不要用 OpenSSL / Python 手算 X25519 公钥（实测会导致 REALITY 握手失败），一律由节点 `sing-box` 生成。

@@ -9,7 +9,7 @@ Cloudflare Worker 控制台，将多台 GCP 代理节点封装为统一的「订
 | `src/index.js` | HTTP 路由（`/admin/*` 管理面 + `/sub/*` 订阅面 + 节点上报接口）、订阅生成（Base64 / Clash YAML）、按节点分区的流量存取、滚动切换编排、DuckDNS 同步 |
 | `src/access.js` | Cloudflare Zero Trust (Access) JWT 校验（纯 WebCrypto RS256，拉取并缓存 `/cdn-cgi/access/certs` JWKS，严格校验签名、`iss`、`aud`、`exp`、`nbf`） |
 | `src/secretstore.js` | AES-256-GCM 加密密钥库（`nodes` / `sub` / `gcp` / `duck` 四分区独立加密与解密，支持首次自动建库、订阅 Token 首次获取懒签发与重置） |
-| `src/gcp.js` | GCP 服务账号 RS256 JWT（WebCrypto）→ OAuth Token → Compute Engine API（`get` / `start` / `stop`） |
+| `src/gcp.js` | GCP 服务账号 RS256 JWT（WebCrypto）→ OAuth Token → Compute Engine API（`get` / `start` / `stop` / `reset`） |
 | `src/ui.js` | 控制台页面、Zero Trust 拦截提示页与旧口令兜底登录页（内联 CSS/JS，无外部依赖） |
 | `src/agent.sh` + `src/agent.js` | 节点侧代理安装脚本（以 Text 模块打包进 Worker，`/agent.sh` 自动注入当前面板 Origin） |
 | `wrangler.example.toml` | Wrangler 配置模板；真实 `wrangler.toml` 不入库 |
@@ -26,10 +26,9 @@ Cloudflare Worker 控制台，将多台 GCP 代理节点封装为统一的「订
 | `GET /admin/` | Cloudflare Access JWT（未配时回退 `DASH_KEY`） | 控制台页面（不随 HTML 下发订阅 Token 明文） |
 | `GET /admin/api/state` | 同上 | 节点状态 + 流量 + 密钥库元数据（含 `secrets.sub` 签发状态）；`?force=1` 跳过 12 秒状态缓存 |
 | `GET /admin/api/sub-token` | 同上 | 查询订阅 Token 签发元数据（只读，不签发） |
-| `POST /admin/api/sub-token` | 同上 + 同源校验 | 首次调用时懒签发随机 Token 并用 `MASTER_KEY` 加密存进 KV `sec:sub:v1`；已签发时解密返回；传 `{"rotate":true}` 立即重置并吊销旧订阅链接 |
+| `POST /admin/api/sub-token` | 同上 + 同源校验 | 首次调用时懒签发随机 Token 并用 `MASTER_KEY` 加密存进 KV `sec:sub:v1`；已签发时解密返回；传 `{"rotate":true}` **统一执行轮换订阅**：作废旧订阅链接 + 全部节点排入新凭据（若更换过 `MASTER_KEY` 则自动重建 `nodes` 分区）+ 重启当前运行中的 GCP 节点立即触发密钥更新 |
 | `POST /admin/api/power` | 同上 + 同源校验 | `{"node":"tw"\|"jp"\|"sg"\|"off"}`，滚动切换或全关 |
 | `POST /admin/api/reconcile` | 同上 + 同源校验 | 手动触发一次滚动切换收尾编排 |
-| `POST /admin/api/rotate` | 同上 + 同源校验 | 排入密钥轮换 `{"nodes":["tw"]}` 或 `"all"`；若更换 `MASTER_KEY` 导致旧库不可解，会直接重建 `nodes` 分区 |
 | `POST /admin/api/dns` | 同上 + 同源校验 | 立即按 GCP 实际公网 IP 强刷 DuckDNS |
 | `POST /admin/api/secret` | 同上 + 同源校验 | `{"kind":"duck","token":...}` 或 `{"kind":"gcp","key":"<SA JSON>"}`，加密写入 KV |
 | `GET /sub/<token>` | 路径 Token（解密比对 `sec:sub:v1`） | 订阅（Base64）；`?target=clash` 或 Clash UA 返回 Clash YAML；未签发或错误返回 `404` |
@@ -77,8 +76,8 @@ dns:<node> / dnsAt:<node> / cron:last / cron:err
 
 **更换 `MASTER_KEY` 恢复流程**：
 1. 执行 `openssl rand -base64 32 | npx wrangler secret put MASTER_KEY`。
-2. 面板会显示「密钥库解不开」告警；点击「全部节点排入轮换」（`POST /admin/api/rotate`），Worker 会用新主密钥重建 `sec:nodes:v1`。
-3. 在「订阅地址」栏点「重置 Token」（`POST /admin/api/sub-token {"rotate":true}`）用新主密钥重新签发加密 `sec:sub:v1`，随后在面板重新粘贴 GCP 服务账号与 DuckDNS Token 即可。
+2. 面板会显示「密钥库解不开」告警；点击「订阅地址」栏的**「轮换订阅」**（`POST /admin/api/sub-token {"rotate":true}`），Worker 会用新主密钥重建 `sec:sub:v1` 与 `sec:nodes:v1` 并重启当前运行节点立即拉取新凭据回报公钥。
+3. 随后在面板重新粘贴 GCP 服务账号与 DuckDNS Token，并将新订阅地址重新导入客户端即可。
 
 ## 部署
 
