@@ -6,8 +6,9 @@ import { loadStore, saveStore, credsOf, desiredOf, newUuid, newSid, hasMasterKey
 const GIB = 1024 ** 3;
 const BUSY = ["RUNNING", "STAGING", "PROVISIONING"];
 
-// 默认三地节点。自己加区域/改机器名不用动代码：在 wrangler.toml 的 [vars] 里放一段
-// NODES_JSON（数组），格式与下面一致，会整体覆盖这个默认值。setup.sh 会按你的输入生成。
+// 内置示例节点（三地区结构示例）。host 是占位符，直接部署是连不上的 ——
+// 自己部署务必在 wrangler.toml 的 [vars] 里放 NODES_JSON（数组，格式与下面一致），
+// 会整体覆盖这份默认值；setup.sh 会按你的输入生成。
 const DEFAULT_NODES = [
   {
     id: "tw",
@@ -16,7 +17,7 @@ const DEFAULT_NODES = [
     fixed: "台湾-台北",
     flag: "TW",
     region: "asia-east1",
-    host: "gcp-tw.duckdns.org",
+    host: "gcp-{tw,jp,sg}.duckdns.org",
     instance: "gcp-tw-proxy",
     zone: "asia-east1-b",
   },
@@ -27,7 +28,7 @@ const DEFAULT_NODES = [
     fixed: "日本-东京",
     flag: "JP",
     region: "asia-northeast1",
-    host: "gcp-jp.duckdns.org",
+    host: "gcp-{tw,jp,sg}.duckdns.org",
     instance: "gcp-jp-proxy",
     zone: "asia-northeast1-b",
   },
@@ -38,13 +39,15 @@ const DEFAULT_NODES = [
     fixed: "新加坡",
     flag: "SG",
     region: "asia-southeast1",
-    host: "gcp-sg.duckdns.org",
+    host: "gcp-{tw,jp,sg}.duckdns.org",
     instance: "gcp-sg-proxy",
     zone: "asia-southeast1-b",
   },
 ];
 
 // 节点清单：优先读 [vars] NODES_JSON，缺省用内置三地
+let warnedFallback = false;
+
 function nodesOf(env) {
   const raw = env.NODES_JSON;
   if (raw) {
@@ -54,6 +57,10 @@ function nodesOf(env) {
     } catch (err) {
       console.error("NODES_JSON 解析失败，回退内置节点：", err.message);
     }
+  }
+  if (!warnedFallback) {
+    warnedFallback = true;
+    console.warn("未配置 NODES_JSON，回退到内置示例节点：域名是占位符，订阅里的链接连不上");
   }
   return DEFAULT_NODES;
 }
