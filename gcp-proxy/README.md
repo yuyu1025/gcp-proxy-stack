@@ -99,6 +99,8 @@ gcloud compute instances add-metadata gcp-tw-proxy --zone=asia-east1-b \
 
 换域名 / 换 token：改实例 metadata 后重启，或直接 `gcloud compute instances add-metadata ... --metadata=ddns-domain=xx,ddns-token=yy`。
 
+注意 DuckDNS **没有 token 重置接口**——token 是账号级的，泄漏了只能换账号（子域要重新注册）或者换一家 DDNS。真要彻底隔离，可以把三条 A 记录搬到 Cloudflare DNS（本仓库已有域名和 Worker，加个 `Zone.DNS:Edit` 的 scoped token 让 Worker 在切区时顺手 upsert 记录即可，节点上就不用跑 ddns.service 了）。
+
 ## 6. 维护备注
 
 - 初始化脚本：`startup-script.template.sh` 是模板，`./render.sh` 把 `config.sh` 里的凭据填进去生成 `startup-script.sh`（生成物不入库）。脚本幂等，开机自动跑，日志 `/var/log/proxy-setup.log`；第 5 段会从 `https://gcp.example.com/agent.sh` 拉流量上报器并装成 `proxy-traffic.timer`
