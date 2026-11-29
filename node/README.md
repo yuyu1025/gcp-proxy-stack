@@ -2,7 +2,7 @@
 
 按 X 上 @0xtutututu 那套「$10 赠金 + 三地区冷备 + sing-box Reality」方案落地，2026-11-29 在本人 GCP 账号里实测完成。
 
-- 项目：`<gcp-project-id>`（结算币种 SGD）
+- 项目：`your-gcp-project-id`（结算币种 SGD）
 - 当前状态：**台湾开机对外服务，东京 / 新加坡已建好并关机冷备**
 
 ## 1. 实测验证结论（对推文的核对）
@@ -78,6 +78,8 @@ cd ~/WorkBuddy/oracle-cloud/node
 | `gcp-tw.duckdns.org` | 台湾 |
 | `gcp-jp.duckdns.org` | 东京 |
 | `gcp-sg.duckdns.org` | 新加坡 |
+
+实际名字由 `DDNS_PREFIX` 决定（如 `my-gcp` → `my-gcp-tw.duckdns.org`），上表按前缀为空时的默认写法。
 
 换域名 / 强刷记录：改 `NODES_JSON` 里的 `host`，token 填在面板；要立刻纠正记录就 `curl "<面板>/api/dns?k=<DASH_KEY>"`（cron 平时只在 IP 变化时写，每小时也会强刷一次防上游被改坏）。DuckDNS **没有 token 重置接口**（账号级），所以要彻底隔离只能换账号，或者把这套搬到 Cloudflare DNS（加个 `Zone.DNS:Edit` 的 scoped token，在 `dnsSync` 里改成调 CF API 就行）。
 

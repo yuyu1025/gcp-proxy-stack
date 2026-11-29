@@ -62,7 +62,7 @@ ask GCP_PROJECT "GCP 项目 ID" "$(gcloud config get-value project 2>/dev/null |
 [ -n "${GCP_PROJECT:-}" ] || die "GCP_PROJECT 不能为空"
 ask CF_ACCOUNT_ID "Cloudflare 账号 ID（留空自动读）" ""
 ask PANEL_HOST "面板域名（CF 托管，如 gcp.example.com；留空只用 workers.dev）" ""
-ask DDNS_PREFIX "DuckDNS 前缀（如 my-gcp → gcp-tw.duckdns.org）" "my-gcp"
+ask DDNS_PREFIX "DuckDNS 前缀（如 my-gcp → my-gcp-tw.duckdns.org）" "my-gcp"
 ask DUCK_TOKEN "DuckDNS token（留空则节点不自动更新 DNS）" ""
 ask MACHINE_TYPE "机型" "e2-micro"
 ask QUOTA_GIB "每个地区额度（GB，仅展示用）" "200"
