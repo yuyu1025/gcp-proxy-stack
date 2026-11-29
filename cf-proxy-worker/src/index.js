@@ -359,16 +359,20 @@ async function powerTo(env, target) {
 
 // ---------- DuckDNS：由 Worker 按 GCP 上的实际公网 IP 维护 ----------
 
-async function dnsSync(env, store) {
+async function dnsSync(env, store, { force = false } = {}) {
   const duck = store && store.duck && store.duck.token;
-  if (!duck) return;
+  if (!duck) return [];
   const nodes = nodesOf(env);
   const states = await Promise.all(nodes.map((n) => nodeStatus(env, store, n, true)));
+  const done = [];
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     const ip = states[i].ip;
     if (states[i].status !== "RUNNING" || !ip) continue;
-    if ((await env.STATE.get(`dns:${n.id}`)) === ip) continue;
+    // 没变也要每小时强刷一次：DuckDNS 那边被改坏时能自己长回来
+    const lastIp = await env.STATE.get(`dns:${n.id}`);
+    const lastAt = Number(await env.STATE.get(`dnsAt:${n.id}`)) || 0;
+    if (!force && lastIp === ip && Date.now() - lastAt < 3600000) continue;
     const domain = String(n.host || "").replace(/\.duckdns\.org$/i, "");
     if (!domain || domain === n.host) continue;
     try {
@@ -376,12 +380,18 @@ async function dnsSync(env, store) {
         `https://www.duckdns.org/update?domains=${encodeURIComponent(domain)}&token=${encodeURIComponent(duck)}&ip=${encodeURIComponent(ip)}`
       );
       const txt = (await res.text()).trim();
-      if (txt === "OK") await env.STATE.put(`dns:${n.id}`, ip);
-      else console.error("duckdns update failed", n.id, txt.slice(0, 40));
+      if (txt === "OK") {
+        await env.STATE.put(`dns:${n.id}`, ip);
+        await env.STATE.put(`dnsAt:${n.id}`, String(Date.now()));
+        done.push({ node: n.id, host: n.host, ip });
+      } else {
+        console.error("duckdns update failed", n.id, txt.slice(0, 40));
+      }
     } catch (err) {
       console.error("duckdns error", n.id, err.message);
     }
   }
+  return done;
 }
 
 // ---------- 路由 ----------
@@ -690,6 +700,12 @@ async function handleRequest(request, env, ctx) {
   if (path === "/api/power" && request.method === "POST") return handlePower(request, env);
 
   if (path === "/api/rotate") return handleRotate(request, env, url);
+
+  if (path === "/api/dns") {
+    const store = await loadStore(env, nodesOf(env));
+    const synced = await dnsSync(env, store, { force: true });
+    return json({ ok: true, synced, hasToken: Boolean(store.duck && store.duck.token) });
+  }
   if (path === "/api/secret" && request.method === "POST") return handleSecret(request, env);
 
   if (path === "/api/reconcile" && request.method === "POST") {

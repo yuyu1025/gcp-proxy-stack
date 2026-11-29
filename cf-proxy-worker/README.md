@@ -41,6 +41,7 @@
 | `POST /api/node/ack` | `Bearer <REPORT_TOKEN>` | 节点应用后回报公钥 `{node,gen,pbk}`；代次匹配才提交，否则 409 |
 | `GET/POST /api/rotate` | `k` 参数或 cookie | 轮换：`?node=tw` / `?node=all`，给匹配的节点排新代次 |
 | `POST /api/secret` | `k` 参数或 cookie | `{"kind":"duck","token":…}` 或 `{"kind":"gcp","key":"<SA JSON>"}`，加密写 KV |
+| `GET /api/dns` | `k` 参数或 cookie | 立刻按 GCP 实际 IP 强刷一次 DuckDNS（cron 每小时也会强刷一次，平时只在 IP 变化时写） |
 | `GET /agent.sh` | 无 | 节点侧代理安装脚本（不含密钥，token 从实例 metadata 读） |
 | `GET /healthz` | 无 | 健康检查 |
 

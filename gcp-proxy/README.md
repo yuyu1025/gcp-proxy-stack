@@ -79,7 +79,7 @@ cd ~/WorkBuddy/oracle-cloud/gcp-proxy
 | `gcp-jp.duckdns.org` | 东京 |
 | `gcp-sg.duckdns.org` | 新加坡 |
 
-换成自己的域名：改 `NODES_JSON` 里的 `host`，把 token 填进面板即可。DuckDNS **没有 token 重置接口**（账号级），所以要彻底隔离只能换账号，或者把这套搬到 Cloudflare DNS（加个 `Zone.DNS:Edit` 的 scoped token，在 `dnsSync` 里改成调 CF API 就行）。
+换域名 / 强刷记录：改 `NODES_JSON` 里的 `host`，token 填在面板；要立刻纠正记录就 `curl "<面板>/api/dns?k=<DASH_KEY>"`（cron 平时只在 IP 变化时写，每小时也会强刷一次防上游被改坏）。DuckDNS **没有 token 重置接口**（账号级），所以要彻底隔离只能换账号，或者把这套搬到 Cloudflare DNS（加个 `Zone.DNS:Edit` 的 scoped token，在 `dnsSync` 里改成调 CF API 就行）。
 
 ## 6. 维护备注
 
