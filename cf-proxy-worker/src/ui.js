@@ -95,6 +95,18 @@ const STYLE = `
   .tip{margin-top:12px;font-size:12.5px;color:var(--muted);line-height:1.7}
   .tip code{background:rgba(255,255,255,.07);padding:1px 5px;border-radius:4px;font-family:ui-monospace,Menlo,monospace;font-size:11.5px}
 
+  .subrow textarea{flex:1 1 320px;min-width:0;background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:#cbd5e1;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
+  .adv{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+  .adv summary{cursor:pointer;font-size:12.5px;color:var(--muted)}
+  .adv summary:hover{color:var(--text)}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+  .genrow{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0 14px}
+  .genrow .cell{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:rgba(255,255,255,.03)}
+  .genrow .cell .k{font-size:11.5px;color:var(--muted)}
+  .genrow .cell .v{font-size:13px;font-variant-numeric:tabular-nums;margin-top:3px}
+  .genrow .cell .v em{font-style:normal;color:#fbbf24;font-size:11.5px;margin-left:4px}
+  @media (max-width:820px){.genrow{grid-template-columns:1fr}}
+
   #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:rgba(20,26,34,.96);border:1px solid var(--line);color:var(--text);padding:10px 16px;border-radius:11px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:60;box-shadow:0 18px 40px -18px #000}
   #toast.show{opacity:1;transform:translate(-50%,0)}
 
@@ -130,7 +142,16 @@ function card(n, quota) {
     </article>`;
 }
 
-export function renderPage(state, subUrl) {
+export function renderPage(state, subUrl, rotateUrl) {
+  const sec = state.secrets || { nodes: {} };
+  const genCells = state.nodes
+    .map((n) => {
+      const s = (sec.nodes || {})[n.id] || {};
+      const pend = s.pendingGen ? `<em>→ ${s.pendingGen} 待生效</em>` : "";
+      return `<div class="cell"><div class="k">${n.cn}</div><div class="v">gen ${s.gen || "-"}${pend}</div></div>`;
+    })
+    .join("");
+  const chip = (ok, text) => `<span class="pill ${ok ? "ok" : "bad"}"><i></i>${text}</span>`;
   const quota = state.quota;
   const totalQuota = state.quotaTotal || quota * state.nodes.length;
   const usedGb = state.total / 1024 ** 3;
@@ -203,6 +224,43 @@ export function renderPage(state, subUrl) {
     <p class="tip">
       注：GCP 官方定价页把 Standard 层级这项写成「账号级合计」，这里是按地区分开计量。若实际按合计结算，超出部分约 $0.11/GB，前期量小可以忽略。
     </p>
+  </section>
+
+  <section class="subbox" style="margin-top:16px">
+    <h2>密钥库与轮换</h2>
+    <div class="chips">
+      ${chip(Boolean(sec.encrypted), sec.encrypted ? "加密密钥库已启用" : "密钥库未启用")}
+      ${chip(Boolean(sec.masterKey), sec.masterKey ? "主密钥已配置" : "缺少 MASTER_KEY")}
+      ${chip(Boolean(sec.gcpFromStore), sec.gcpFromStore ? "GCP 服务账号在库里" : "GCP 服务账号未入库")}
+      ${chip(Boolean(sec.duck), sec.duck ? "DuckDNS 由面板维护" : "DuckDNS 未接管")}
+    </div>
+    <div class="genrow">${genCells}</div>
+    <div class="subrow">
+      <input id="roturl" readonly value="${rotateUrl}">
+      <button class="btn ghost" id="copyrot">复制轮换链接</button>
+    </div>
+    <div class="acts" style="margin-top:12px">
+      <button class="btn primary" id="rotlive">轮换运行中的节点</button>
+      <button class="btn" id="rotall">全部节点排入轮换</button>
+    </div>
+    <p class="tip">
+      节点凭据（UUID、short_id、Reality 公钥）加密存在 KV 里，主密钥只在 Worker secret 中。
+      Reality <b>私钥只存在于节点本地</b>，面板拿不到，因此轮换 = 节点自己重生成密钥对再把公钥报上来。
+      轮换后节点 60 秒内自动生效，订阅内容随之切换 —— <b>订阅地址不变，但客户端要刷新一次订阅</b>。
+      链接可直接 GET 触发：<code>/api/rotate?k=…&amp;node=tw</code>，<code>node=all</code> 表示全部。
+    </p>
+    <details class="adv">
+      <summary>写入 GCP 服务账号 / DuckDNS token（加密存进 KV，不再用 Worker secret）</summary>
+      <div class="subrow" style="margin-top:12px">
+        <input id="ducktok" placeholder="DuckDNS token（形如 6597d3a0-…）">
+        <button class="btn ghost" id="saveduck">保存</button>
+      </div>
+      <div class="subrow" style="margin-top:8px">
+        <textarea id="sajson" rows="4" placeholder='粘贴 GCP 服务账号 JSON（含 client_email 与 private_key）'></textarea>
+        <button class="btn ghost" id="savegcp">保存</button>
+      </div>
+      <p class="tip">服务账号只需要自定义角色里的 <code>compute.instances.get / start / stop</code> 权限。</p>
+    </details>
   </section>
 </div>
 <div id="toast"></div>
@@ -375,6 +433,49 @@ document.getElementById('import').addEventListener('click', function(e){
   e.preventDefault();
   var b64 = btoa(SUB);
   location.href = 'shadowrocket://add/sub://' + b64 + '?remark=GCP-Proxy';
+});
+
+async function rotate(ids, label){
+  if(!ids.length){ toast('没有运行中的节点'); return; }
+  if(!confirm('轮换 ' + label + ' 的 UUID 与 Reality 密钥？\n\n节点约 60 秒内自动生效，之后客户端需要刷新订阅才能继续连接。')) return;
+  try {
+    var r = await fetch('/api/rotate', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({nodes: ids})
+    });
+    var d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    toast('已排入轮换：' + d.rotated.map(function(x){ return x.id + '→gen' + x.gen; }).join('、'));
+    refresh(true);
+    pollFast();
+  } catch(e){ toast('轮换失败：' + e.message); }
+}
+
+document.getElementById('rotlive').addEventListener('click', function(){
+  var ids = S.nodes.filter(function(n){ return n.status === 'RUNNING'; }).map(function(n){ return n.id; });
+  rotate(ids, '运行中的节点');
+});
+document.getElementById('rotall').addEventListener('click', function(){
+  rotate(S.nodes.map(function(n){ return n.id; }), '全部三个地区');
+});
+document.getElementById('copyrot').addEventListener('click', function(){
+  copy(document.getElementById('roturl').value, '轮换链接已复制');
+});
+document.getElementById('saveduck').addEventListener('click', async function(){
+  var t = document.getElementById('ducktok').value.trim();
+  if(!t){ toast('先填 token'); return; }
+  var r = await fetch('/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'duck',token:t})});
+  var d = await r.json();
+  toast(r.ok ? 'DuckDNS token 已加密保存' : ('保存失败：' + (d.error || r.status)));
+  if(r.ok) refresh(true);
+});
+document.getElementById('savegcp').addEventListener('click', async function(){
+  var k = document.getElementById('sajson').value.trim();
+  if(!k){ toast('先粘贴服务账号 JSON'); return; }
+  var r = await fetch('/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'gcp',key:k})});
+  var d = await r.json();
+  toast(r.ok ? ('服务账号已保存：' + d.gcp) : ('保存失败：' + (d.error || r.status)));
+  if(r.ok) refresh(true);
 });
 
 render(S);

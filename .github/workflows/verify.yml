@@ -14,15 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 脚本语法
+      - name: shell 语法
         run: |
-          for f in gcp-proxy/*.sh; do bash -n "$f" && echo "ok  $f"; done
-          python3 -m py_compile gcp-proxy/make-link.py cf-proxy-worker/watch.py
+          for f in setup.sh gcp-proxy/*.sh cf-proxy-worker/src/*.sh; do bash -n "$f" && echo "ok  $f"; done
+
+      - name: python 语法
+        run: |
+          python3 -m py_compile cf-proxy-worker/watch.py
           echo "python ok"
+
+      - name: Worker 打包检查
+        run: npx --yes esbuild@0.25 cf-proxy-worker/src/index.js --bundle --format=esm --loader:.sh=text --outfile=/dev/null
 
       - name: 明文凭据扫描
         run: |
-          # 只看已跟踪文件；config.example.sh 里的全零 UUID 是占位符，排除掉
+          # 只看已跟踪文件；模板里的占位符是 __XXX__，正常不会命中
           if git grep -nE \
               '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|BEGIN [A-Z ]*PRIVATE KEY|token=[0-9a-f]{8}-[0-9a-f]{4}' \
               -- . ':(exclude).github' \

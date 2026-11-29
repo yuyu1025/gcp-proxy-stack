@@ -1,8 +1,9 @@
 // GCP 实例控制：用服务账号 JWT 直连 Compute Engine API
+// 服务账号可以从加密密钥库里取（sa 参数），不再依赖 Worker secret。
 const SCOPE = "https://www.googleapis.com/auth/compute";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 
-let tokenCache = { value: "", exp: 0 };
+let tokenCache = { id: "", value: "", exp: 0 };
 
 function b64url(bytes) {
   let s = "";
@@ -32,21 +33,22 @@ async function importPrivateKey(pem) {
   );
 }
 
-export async function accessToken(env) {
+export async function accessToken(sa) {
   const now = Math.floor(Date.now() / 1000);
-  if (tokenCache.value && tokenCache.exp - 120 > now) return tokenCache.value;
+  const id = `${sa.email}:${(sa.key || "").length}`;
+  if (tokenCache.id === id && tokenCache.value && tokenCache.exp - 120 > now) return tokenCache.value;
 
   const header = b64urlText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claim = b64urlText(
     JSON.stringify({
-      iss: env.GCP_SA_EMAIL,
+      iss: sa.email,
       scope: SCOPE,
       aud: TOKEN_URL,
       iat: now,
       exp: now + 3600,
     })
   );
-  const key = await importPrivateKey(env.GCP_SA_KEY);
+  const key = await importPrivateKey(sa.key);
   const sig = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
@@ -66,17 +68,17 @@ export async function accessToken(env) {
     throw new Error(`gcp token: ${res.status} ${(await res.text()).slice(0, 180)}`);
   }
   const data = await res.json();
-  tokenCache = { value: data.access_token, exp: now + (data.expires_in || 3600) };
+  tokenCache = { id, value: data.access_token, exp: now + (data.expires_in || 3600) };
   return tokenCache.value;
 }
 
-function instanceUrl(env, node) {
-  return `https://compute.googleapis.com/compute/v1/projects/${env.GCP_PROJECT}/zones/${node.zone}/instances/${node.instance}`;
+function instanceUrl(project, node) {
+  return `https://compute.googleapis.com/compute/v1/projects/${project}/zones/${node.zone}/instances/${node.instance}`;
 }
 
-export async function describe(env, node) {
-  const token = await accessToken(env);
-  const res = await fetch(instanceUrl(env, node), {
+export async function describe(project, sa, node) {
+  const token = await accessToken(sa);
+  const res = await fetch(instanceUrl(project, node), {
     headers: { authorization: `Bearer ${token}` },
   });
   if (res.status === 404) return { status: "MISSING", ip: null };
@@ -87,9 +89,9 @@ export async function describe(env, node) {
   return { status: j.status || "UNKNOWN", ip: ip || null };
 }
 
-export async function instanceAction(env, node, op) {
-  const token = await accessToken(env);
-  const res = await fetch(`${instanceUrl(env, node)}/${op}`, {
+export async function instanceAction(project, sa, node, op) {
+  const token = await accessToken(sa);
+  const res = await fetch(`${instanceUrl(project, node)}/${op}`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-length": "0" },
   });
@@ -99,6 +101,6 @@ export async function instanceAction(env, node, op) {
   return true;
 }
 
-export function hasCredentials(env) {
-  return Boolean(env.GCP_SA_EMAIL && env.GCP_SA_KEY);
+export function hasCredentials(sa) {
+  return Boolean(sa && sa.email && sa.key);
 }

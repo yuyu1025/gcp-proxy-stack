@@ -1,11 +1,9 @@
 # 复制成 config.sh 后填真实值：cp config.example.sh config.sh
 # config.sh 已被 .gitignore 忽略，不要提交。
 #
-# 生成脚本：./render.sh   →  startup-script.sh / test-node.sh
-# 生成链接：python3 make-link.py
-UUID="00000000-0000-4000-8000-000000000000"
-PRIV_KEY="<Reality 私钥，sing-box generate reality-keypair 的 PrivateKey>"
-PBK="<同一对密钥的 PublicKey>"
-SHORT_ID="<1-16 位十六进制>"
-SNI="www.apple.com"
-DUCK_TOKEN="<DuckDNS token，可选>"
+# 生成开机脚本：./render.sh  →  startup-script.sh / test-node.sh
+# 这里只需要面板地址 —— UUID、short_id、Reality 密钥对全部由节点和 Worker 自己管。
+PANEL_URL="https://gcp.example.com"
+GCP_PROJECT="your-project-id"
+# 可选：DuckDNS token（也可以部署后在面板里填，会加密存进 KV）
+DUCK_TOKEN=""

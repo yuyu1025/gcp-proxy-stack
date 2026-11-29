@@ -26,10 +26,10 @@
 | `gcp-jp-proxy` | asia-northeast1-b（东京） | f1-micro | 10GB pd-standard | TERMINATED | 启动后重新分配 |
 | `gcp-sg-proxy` | asia-southeast1-b（新加坡） | f1-micro | 10GB pd-standard | TERMINATED | 启动后重新分配 |
 
-三台共用同一套凭据，切换节点不用改客户端参数：
+三台各自有一套凭据（UUID / short_id / Reality 密钥对互不相同），客户端只认订阅，不用关心：
 
 - 协议：VLESS + XTLS Vision + REALITY（伪装 `www.apple.com`），端口 443
-- UUID / Reality 密钥对 / shortId：在 `config.sh` 里（gitignore），见第 6 节「凭据放在哪」
+- 凭据由面板下发、密钥对在节点本地生成，见第 6 节「凭据放在哪」
 - 系统：Debian 12，已开 BBR（fq + bbr），sing-box 1.14.6，`systemctl enable` 开机自启
 
 防火墙：公网只放行 tcp:443；SSH 只允许 IAP 隧道（35.235.240.0/20），默认的 22/3389 全网放行规则已删除。
@@ -65,66 +65,42 @@ cd ~/WorkBuddy/oracle-cloud/gcp-proxy
 ./node.sh off        # 全部关机（只留磁盘费）
 ```
 
-每次开关机公网 IP 会变，但客户端用的是 DuckDNS 固定域名，**不用重扫码**。`node.sh` 会在开机后自动等 DNS 同步再输出链接。
-当前节点链接由 `make-link.py` 现场生成（凭据从 `config.sh` 读），形状是：
+每次开关机公网 IP 会变，但客户端用的是 DuckDNS 固定域名，**不用重扫码**。`node.sh` 会等 DNS 同步后再提示。
+节点链接、订阅地址、二维码都在面板里（每张卡片有「复制链接」，页头有订阅地址和「导入 Shadowrocket」），不再本地生成
+—— 因为凭据现在由 Worker 管，本地不再持有可拼链接的私钥/公钥组合。
 
-```
-vless://<UUID>@gcp-tw.duckdns.org:443?encryption=none&flow=xtls-rprx-vision
-  &security=reality&sni=www.apple.com&fp=chrome&pbk=<PBK>&sid=<SHORT_ID>
-  &type=tcp&headerType=none#GCP-TW-Taipei
-```
+## 5. DuckDNS 固定域名（由 Worker 维护）
 
-二维码也一起生成（`GCP-TW-Taipei.png`），这两个产物都**不入库**——里面就是能直接连上的凭据。
+三条子域都在 DuckDNS 上，但**更新动作搬到了 Worker**：cron 每分钟读一次 GCP 上实例的实际公网 IP，和上次同步的值不一样才调 DuckDNS 更新接口。token 加密存在 Worker 的 KV 里（面板「密钥库」里可以改），节点上不再有 `ddns.service`，实例 metadata 里也没有 token。
 
-## 5. DuckDNS 固定域名（已配置完成）
+| 子域 | 对应节点 |
+|---|---|
+| `gcp-tw.duckdns.org` | 台湾 |
+| `gcp-jp.duckdns.org` | 东京 |
+| `gcp-sg.duckdns.org` | 新加坡 |
 
-账号用 Google 登录（本人邮箱）。token 不写入仓库，存在 1Password 里（条目 `DuckDNS`）；配置时通过实例 metadata 下发：
-
-```bash
-gcloud compute instances add-metadata gcp-tw-proxy --zone=asia-east1-b \
-  --metadata=ddns-domain=my-gcp-tw,ddns-token=<TOKEN>
-```
-
-三个子域：
-
-| 子域 | 对应节点 | 解析状态 |
-|---|---|---|
-| `gcp-tw.duckdns.org` | 台湾 | 开机时写入当前公网 IP |
-| `gcp-jp.duckdns.org` | 东京 | 开机时自动写入；关机后保留上次 IP（面板订阅会跳过关机节点） |
-| `gcp-sg.duckdns.org` | 新加坡 | 同上 |
-
-实现方式：三台实例的 metadata 里写了 `ddns-domain` / `ddns-token`，`startup-script` 在每次开机时创建 `ddns.service`，读取实例元数据里的公网 IP 后调 DuckDNS 接口更新 A 记录（日志 `/var/log/ddns-update.log`）。
-
-已验证：手动把 `my-gcp-tw` 的记录改成 `1.1.1.1`，在节点上 `systemctl start ddns.service`，4 秒后解析被改回当前公网 IP；客户端用域名连接实测出口仍在台北。
-
-换域名 / 换 token：改实例 metadata 后重启，或直接 `gcloud compute instances add-metadata ... --metadata=ddns-domain=xx,ddns-token=yy`。
-
-注意 DuckDNS **没有 token 重置接口**——token 是账号级的，泄漏了只能换账号（子域要重新注册）或者换一家 DDNS。真要彻底隔离，可以把三条 A 记录搬到 Cloudflare DNS（本仓库已有域名和 Worker，加个 `Zone.DNS:Edit` 的 scoped token 让 Worker 在切区时顺手 upsert 记录即可，节点上就不用跑 ddns.service 了）。
+换成自己的域名：改 `NODES_JSON` 里的 `host`，把 token 填进面板即可。DuckDNS **没有 token 重置接口**（账号级），所以要彻底隔离只能换账号，或者把这套搬到 Cloudflare DNS（加个 `Zone.DNS:Edit` 的 scoped token，在 `dnsSync` 里改成调 CF API 就行）。
 
 ## 6. 维护备注
 
-- 初始化脚本：`startup-script.template.sh` 是模板，`./render.sh` 把 `config.sh` 里的凭据填进去生成 `startup-script.sh`（生成物不入库）。脚本幂等，开机自动跑，日志 `/var/log/proxy-setup.log`；第 5 段会从 `https://gcp.example.com/agent.sh` 拉流量上报器并装成 `proxy-traffic.timer`
-- 换 UUID / Reality 密钥：改 `config.sh` → `./render.sh` → `add-metadata` 三台的 startup-script → 重启
-- `make-link.py`：默认输出三个固定域名的链接 + 二维码（`GCP-TW-Taipei.png` 等）；`python3 make-link.py TW=1.2.3.4` 可按 IP 生成临时链接
+- 初始化脚本：`startup-script.template.sh` 是模板，`./render.sh` 只替换面板地址生成 `startup-script.sh`（生成物不入库）。**脚本里没有任何密钥**，开机时向面板取 UUID/short_id。
+- 第 3 段从 `<面板>/agent.sh` 拉节点代理，装成 `proxy-agent.timer`（60 秒一次）：流量约每 5 分钟上报一次，同时比对凭据代次，变了就本地重生密钥对、写配置、重启 sing-box，再把公钥报回去。
+- 换凭据不用改开机脚本了：面板点「轮换」，或 `curl "<面板>/api/rotate?k=<DASH_KEY>&node=all"`。节点 60 秒内生效，订阅自动切。
+- 自检：`gcloud compute ssh <inst> --zone=<zone> --tunnel-through-iap --command="sudo bash -s" < test-node.sh`（从节点本地配置读凭据，跑一遍端到端）。
 
 ### 凭据放在哪
 
 | 值 | 位置 |
 |---|---|
-| `UUID` / `PRIV_KEY` / `PBK` / `SHORT_ID` / `SNI` | `gcp-proxy/config.sh`（gitignore）+ GitHub 仓库 Secrets（同名变量） |
-| `DUCK_TOKEN` | 同上；运行时只在实例 metadata `ddns-token` |
-| Worker 用的节点凭据 | Cloudflare Worker secret：`VLESS_UUID` / `VLESS_PBK` / `VLESS_SID`（`VLESS_SNI` 是 vars） |
+| AES-256-GCM 主密钥 | Worker secret `MASTER_KEY`；本地 `config.sh` 里有一份（gitignore） |
+| 各节点 UUID / short_id / Reality 公钥 | KV 里的加密密钥库（分区：nodes / gcp / duck） |
+| Reality 私钥 | 只在节点 `/etc/sing-box/reality.key`（600），Worker 拿不到 |
+| GCP 服务账号 | 面板里粘贴 → 加密进 KV |
+| DuckDNS token | 面板里粘贴 → 加密进 KV |
 
-`config.sh` 丢了不用重配节点：跑仓库里的 `render-node-scripts` workflow，用 Secrets 重新渲染脚本并下载即可（Secret 值本身读不回来）；节点上 `/etc/sing-box/config.json` 里也有完整私钥。
+`config.sh` 丢了不影响线上：它现在只有 `MASTER_KEY` 和面板地址。要重建节点，写 `startup-script` + `report-token` metadata 开机即可，节点会自己领一套新凭据。
 
-第一次部署：`cp config.example.sh config.sh` 填值 → `./render.sh`。
-- sing-box 版本：1.14.6（GitHub release 的 .deb）
-- 节点自带 `curl` 出网测试方法（在服务器上验证 Reality 是否正常）：
-
-```bash
-sing-box check -c /etc/sing-box/config.json
-systemctl status sing-box
-```
+第一次部署：`cp config.example.sh config.sh` 填 `PANEL_URL` → `./render.sh`。
 
 ## 7. 网页控制台（Cloudflare Worker）
 
@@ -132,7 +108,8 @@ systemctl status sing-box
 
 - 地址：<https://gcp.example.com/>（首次 `?k=<DASH_KEY>` 进入，之后 cookie 记住 30 天）
 - 订阅：`https://gcp.example.com/sub/<SUB_TOKEN>`，固定 6 个入口——三个地区各有「固定名」和「剩余流量名」两条，指向同一台机器。**换地区不用重新导入订阅**，客户端里选中对应节点即可；`?target=clash` 出 Clash YAML
-- 流量：节点上 `proxy-traffic.timer` 每 5 分钟把本月累计出向字节 POST 给 Worker（`/api/report`），面板显示三地合计已用 / 剩余，以及每个地区各自的 200 GB 额度；订阅里的名称带该地区剩余额度
+- 流量：节点上 `proxy-agent.timer` 每 5 分钟把本月累计出向字节 POST 给 Worker（`/api/report`），面板显示三地合计已用 / 剩余，以及每个地区各自的 200 GB 额度；订阅里的名称带该地区剩余额度
+- 密钥：面板底部「密钥库与轮换」，能看到每个区的凭据代次、一键轮换、复制轮换链接，也能把 GCP 服务账号 / DuckDNS token 加密写进 KV
 - 切换：面板点「切换到这里」是**滚动切换**——先拉起目标机，等它开机脚本跑完回报 `/api/ready`，再关旧机，两台重叠 1–2 分钟，切换期间客户端不断线。编排由 cron（每分钟）+ 面板轮询 + `/api/reconcile` 三路驱动，目标机 150 秒未就绪则超时兜底收尾
 
 源码与部署说明：`../cf-proxy-worker/`（`README.md` 里有路由表、密钥清单、轮换方法）。

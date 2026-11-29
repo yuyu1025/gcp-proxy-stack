@@ -1,15 +1,15 @@
 #!/bin/bash
-# GCP proxy node bootstrap: sing-box VLESS+Vision+Reality, BBR, optional DuckDNS
+# GCP proxy node bootstrap: sing-box VLESS+Vision+Reality + BBR，凭据由面板下发
 #
-# ⚠️ 这是模板，不是可执行文件。凭据由 render.sh 从 config.sh 填进来，生成 startup-script.sh。
-#    直接跑模板会因为没有 UUID / Reality 私钥而失败。
+# ⚠️ 这是模板，不是可执行文件。render.sh 会把 __PANEL_URL__ 填成你的 Worker 地址，
+#    生成 startup-script.sh。脚本里不再包含任何密钥：
+#      · UUID / short_id 开机时向 Worker 取
+#      · Reality 密钥对由节点本地 `sing-box generate reality-keypair` 生成，私钥只留在本机
+#      · DuckDNS 由 Worker 按 GCP 实际公网 IP 维护
 exec > /var/log/proxy-setup.log 2>&1
 set -x
 
-UUID="__UUID__"
-PRIV_KEY="__PRIV_KEY__"
-SHORT_ID="__SHORT_ID__"
-SNI="__SNI__"
+PANEL_URL="__PANEL_URL__"
 
 meta() { curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
 
@@ -36,87 +36,25 @@ if ! command -v sing-box >/dev/null 2>&1; then
       && dpkg -i sb.deb || { curl -fsSL https://sing-box.app/install.sh | sh; }
   fi
 fi
-
-# ---------- 3. config ----------
 mkdir -p /etc/sing-box
-cat > /etc/sing-box/config.json <<EOF
-{
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "0.0.0.0",
-      "listen_port": 443,
-      "users": [
-        { "uuid": "${UUID}", "flow": "xtls-rprx-vision" }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "${SNI}",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "${SNI}", "server_port": 443 },
-          "private_key": "${PRIV_KEY}",
-          "short_id": ["${SHORT_ID}"]
-        }
-      }
-    }
-  ],
-  "outbounds": [
-    { "type": "direct", "tag": "direct" },
-    { "type": "block", "tag": "block" }
-  ]
-}
-EOF
 
-systemctl enable sing-box
-systemctl restart sing-box
-sleep 3
-systemctl is-active sing-box
-
-# ---------- 4. optional DuckDNS ----------
-DDNS_DOMAIN=$(meta ddns-domain || true)
-DDNS_TOKEN=$(meta ddns-token || true)
-if [ -n "$DDNS_DOMAIN" ] && [ -n "$DDNS_TOKEN" ]; then
-  mkdir -p /usr/local/bin
-  cat > /usr/local/bin/ddns-update.sh <<EOF
-#!/bin/bash
-EXT_IP=\$(curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)
-[ -z "\$EXT_IP" ] && exit 0
-curl -s "https://www.duckdns.org/update?domains=${DDNS_DOMAIN}&token=${DDNS_TOKEN}&ip=\$EXT_IP" > /var/log/ddns-update.log 2>&1
-EOF
-  chmod +x /usr/local/bin/ddns-update.sh
-  cat > /etc/systemd/system/ddns.service <<'EOF'
-[Unit]
-Description=DuckDNS update
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/ddns-update.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable --now ddns.service
-fi
-
-# ---------- 5. traffic reporter (installed from Cloudflare Worker) ----------
-if curl -fsSL --retry 3 --max-time 30 https://gcp.example.com/agent.sh -o /usr/local/bin/proxy-traffic-install.sh; then
-  bash /usr/local/bin/proxy-traffic-install.sh
+# ---------- 3. 节点代理：取凭据、生成密钥对、写配置、起服务、上报流量 ----------
+if curl -fsSL --retry 3 --max-time 30 "${PANEL_URL}/agent.sh" -o /usr/local/bin/proxy-agent-install.sh; then
+  bash /usr/local/bin/proxy-agent-install.sh "$PANEL_URL" || echo "agent install failed"
+  systemctl enable --now sing-box 2>/dev/null || true
+  systemctl restart sing-box 2>/dev/null || true
+  sleep 3
+  systemctl is-active sing-box
 else
-  echo "traffic reporter install skipped (panel unreachable)"
+  echo "agent install skipped (panel unreachable)"
 fi
 
-# ---------- 6. 就绪回报（面板据此在"新机就绪后"再关旧机） ----------
+# ---------- 4. 就绪回报（面板据此在"新机就绪后"再关旧机） ----------
 REPORT_TOKEN=$(meta report-token || true)
 INST_NAME=$(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name" || true)
 NODE_ID=$(printf '%s' "$INST_NAME" | sed -E 's/^gcp-//; s/-proxy$//')
-if [ -n "$REPORT_TOKEN" ] && [ -n "$NODE_ID" ]; then
-  curl -fsS --max-time 15 -X POST https://gcp.example.com/api/ready \
+if [ -n "$REPORT_TOKEN" ] && [ -n "$NODE_ID" ] && systemctl is-active --quiet sing-box; then
+  curl -fsS --max-time 15 -X POST "${PANEL_URL}/api/ready" \
     -H "authorization: Bearer $REPORT_TOKEN" -H 'content-type: application/json' \
     -d "{\"node\":\"$NODE_ID\"}" || true
 fi

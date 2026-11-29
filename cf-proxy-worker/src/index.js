@@ -1,11 +1,14 @@
 import { describe, instanceAction, hasCredentials } from "./gcp.js";
 import { renderPage, renderLogin } from "./ui.js";
-import { AGENT_SH } from "./agent.js";
+import { agentSh } from "./agent.js";
+import { loadStore, saveStore, credsOf, desiredOf, newUuid, newSid, hasMasterKey } from "./secretstore.js";
 
 const GIB = 1024 ** 3;
 const BUSY = ["RUNNING", "STAGING", "PROVISIONING"];
 
-export const NODES = [
+// 默认三地节点。自己加区域/改机器名不用动代码：在 wrangler.toml 的 [vars] 里放一段
+// NODES_JSON（数组），格式与下面一致，会整体覆盖这个默认值。setup.sh 会按你的输入生成。
+const DEFAULT_NODES = [
   {
     id: "tw",
     name: "台湾 · 台北",
@@ -41,13 +44,28 @@ export const NODES = [
   },
 ];
 
-// 节点凭据从 Worker secret 读，不写进仓库：VLESS_UUID / VLESS_PBK / VLESS_SID（SNI 走 vars，默认 www.apple.com）
-const creds = (env) => ({
-  uuid: env.VLESS_UUID,
-  sni: env.VLESS_SNI || "www.apple.com",
-  pbk: env.VLESS_PBK,
-  sid: env.VLESS_SID,
-});
+// 节点清单：优先读 [vars] NODES_JSON，缺省用内置三地
+function nodesOf(env) {
+  const raw = env.NODES_JSON;
+  if (raw) {
+    try {
+      const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (Array.isArray(arr) && arr.length) return arr;
+    } catch (err) {
+      console.error("NODES_JSON 解析失败，回退内置节点：", err.message);
+    }
+  }
+  return DEFAULT_NODES;
+}
+
+const sniOf = (env) => env.VLESS_SNI || "www.apple.com";
+
+// 服务账号：优先密钥库（加密存 KV），其次环境变量
+function saOf(env, st) {
+  if (st && st.gcp && st.gcp.email && st.gcp.key) return st.gcp;
+  if (env.GCP_SA_EMAIL && env.GCP_SA_KEY) return { email: env.GCP_SA_EMAIL, key: env.GCP_SA_KEY };
+  return null;
+}
 
 // ---------- helpers ----------
 
@@ -82,9 +100,13 @@ function authorized(request, env) {
   return safeEqual(key, env.DASH_KEY);
 }
 
+function bearer(request) {
+  return (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+}
+
 // 每个地区各有一份免费额度（三个地区合计 3 × 200 GB）
 const quotaBytes = (env) => Number(env.QUOTA_GIB || 200) * GIB;
-const quotaTotal = (env) => quotaBytes(env) * NODES.length;
+const quotaTotal = (env) => quotaBytes(env) * nodesOf(env).length;
 
 // ---------- traffic state ----------
 
@@ -104,13 +126,12 @@ const setWant = (env, want) => env.STATE.put("want", JSON.stringify(want));
 
 // ---------- 订阅 ----------
 
-function vlessLink(env, host, name) {
-  const c = creds(env);
+function vlessLink(c, sni, host, name) {
   const q = new URLSearchParams({
     encryption: "none",
     flow: "xtls-rprx-vision",
     security: "reality",
-    sni: c.sni,
+    sni,
     fp: "chrome",
     pbk: c.pbk,
     sid: c.sid,
@@ -121,9 +142,10 @@ function vlessLink(env, host, name) {
 }
 
 // 每个地区两个入口：固定名（供代理链引用）+ 带该地区剩余流量的名字（在客户端里直接看用量）
-function subEntries(quota, traffic) {
+function subEntries(quota, traffic, nodes, store) {
   const out = [];
-  for (const n of NODES) {
+  for (const n of nodes) {
+    if (!credsOf(store, n.id)) continue; // 还没回报过公钥的节点先不上订阅
     const used = Number((traffic[n.id] && traffic[n.id].b) || 0);
     const left = Math.max(0, quota - used) / GIB;
     // 向下取一位小数，避免刚用掉几 MB 还显示 200.0；整数值不补 .0
@@ -135,9 +157,10 @@ function subEntries(quota, traffic) {
   return out;
 }
 
-function clashConfig(entries, c) {
+function clashConfig(entries, store, sni) {
   const lines = ["port: 7890", "socks-port: 7891", "allow-lan: false", "mode: rule", "log-level: info", "proxies:"];
   for (const e of entries) {
+    const c = credsOf(store, e.node);
     lines.push(
       `  - name: "${e.name}"`,
       `    type: vless`,
@@ -148,7 +171,7 @@ function clashConfig(entries, c) {
       `    udp: true`,
       `    tls: true`,
       `    flow: xtls-rprx-vision`,
-      `    servername: ${c.sni}`,
+      `    servername: ${sni}`,
       `    client-fingerprint: chrome`,
       `    reality-opts:`,
       `      public-key: ${c.pbk}`,
@@ -174,12 +197,13 @@ function subUserInfo(total, quota) {
 
 const statusCache = new Map();
 
-async function nodeStatus(env, node, force = false) {
+async function nodeStatus(env, st, node, force = false) {
   const hit = statusCache.get(node.id);
   if (!force && hit && Date.now() - hit.ts < 12000) return hit.value;
-  if (!hasCredentials(env)) return { status: "UNKNOWN", ip: null };
+  const sa = saOf(env, st);
+  if (!hasCredentials(sa)) return { status: "UNKNOWN", ip: null };
   try {
-    const value = await describe(env, node);
+    const value = await describe(env.GCP_PROJECT, sa, node);
     statusCache.set(node.id, { ts: Date.now(), value });
     return value;
   } catch (err) {
@@ -193,30 +217,37 @@ async function buildState(env, { force = false } = {}) {
   const quota = quotaBytes(env);
   const totalQuota = quotaTotal(env);
 
-  const nodes = await Promise.all(
-    NODES.map(async (node) => {
-      const st = await nodeStatus(env, node, force);
-      const rec = traffic[node.id] || {};
-      const bytes = Number(rec.b || 0);
-      return {
-        id: node.id,
-        name: node.name,
-        cn: node.cn,
-        fixed: node.fixed,
-        tag: node.fixed,
-        flag: node.flag,
-        region: node.region,
-        host: node.host,
-        status: st.status,
-        ip: st.ip || null,
-        bytes,
-        quota,
-        remaining: Math.max(0, quota - bytes),
-        reportedAt: Number(rec.ts || 0),
-        link: vlessLink(env, node.host, node.fixed),
-      };
-    })
-  );
+  const listed = nodesOf(env);
+  const store = await loadStore(env, listed);
+  const nst = await Promise.all(listed.map((node) => nodeStatus(env, store, node, force)));
+
+  const nodes = listed.map((node, i) => {
+    const st = nst[i];
+    const rec = traffic[node.id] || {};
+    const bytes = Number(rec.b || 0);
+    const c = credsOf(store, node.id);
+    const meta = store.nodes[node.id] || {};
+    return {
+      id: node.id,
+      name: node.name,
+      cn: node.cn,
+      fixed: node.fixed,
+      tag: node.fixed,
+      flag: node.flag,
+      region: node.region,
+      host: node.host,
+      status: st.status,
+      ip: st.ip || null,
+      bytes,
+      quota,
+      remaining: Math.max(0, quota - bytes),
+      reportedAt: Number(rec.ts || 0),
+      link: c ? vlessLink(c, sniOf(env), node.host, node.fixed) : "",
+      gen: Number(meta.gen || 0),
+      pendingGen: meta.next ? Number(meta.next.gen) : 0,
+      keyAckedAt: Number(meta.updatedAt || 0),
+    };
+  });
 
   const total = nodes.reduce((sum, n) => sum + n.bytes, 0);
   const want = await readWant(env);
@@ -238,7 +269,18 @@ async function buildState(env, { force = false } = {}) {
       last: Number((await env.STATE.get("cron:last")) || 0),
       err: (await env.STATE.get("cron:err")) || "",
     },
-    controlEnabled: hasCredentials(env),
+    secrets: {
+      encrypted: Boolean(store.persistent),
+      masterKey: hasMasterKey(env),
+      broken: store.broken || "",
+      gcpFromStore: Boolean(store.gcp && store.gcp.key),
+      duck: Boolean(store.duck && store.duck.token),
+      nodes: nodes.reduce((acc, n) => {
+        acc[n.id] = { gen: n.gen, pendingGen: n.pendingGen, keyAckedAt: n.keyAckedAt, hasKey: Boolean(n.link) };
+        return acc;
+      }, {}),
+    },
+    controlEnabled: hasCredentials(saOf(env, store)),
     now: Date.now(),
   };
 }
@@ -256,18 +298,20 @@ async function reconcile(env, { force = false } = {}) {
     await env.STATE.put("reconcileAt", String(Date.now()));
   }
 
-  const target = NODES.find((n) => n.id === want.node);
+  const nodes = nodesOf(env);
+  const target = nodes.find((n) => n.id === want.node);
   if (!target) return null;
 
-  const states = await Promise.all(NODES.map((n) => nodeStatus(env, n, true)));
-  const idx = NODES.findIndex((n) => n.id === want.node);
+  const st = await loadStore(env, nodes);
+  const states = await Promise.all(nodes.map((n) => nodeStatus(env, st, n, true)));
+  const idx = nodes.findIndex((n) => n.id === want.node);
   const elapsed = Date.now() - want.since;
 
   if (states[idx].status !== "RUNNING") {
     if (elapsed > 180000 && !want.retried) {
       want.retried = true;
       await setWant(env, want);
-      await instanceAction(env, target, "start").catch(() => null);
+      await instanceAction(env.GCP_PROJECT, saOf(env, st), target, "start").catch(() => null);
     }
     return null;
   }
@@ -277,9 +321,11 @@ async function reconcile(env, { force = false } = {}) {
   if (!readyOk && elapsed < 150000) return null; // 新节点还在开机，旧节点继续服务
 
   const stops = [];
-  NODES.forEach((n, i) => {
+  nodes.forEach((n, i) => {
     if (n.id === target.id) return;
-    if (BUSY.includes(states[i].status)) stops.push(instanceAction(env, n, "stop").catch(() => null));
+    if (BUSY.includes(states[i].status)) {
+      stops.push(instanceAction(env.GCP_PROJECT, saOf(env, st), n, "stop").catch(() => null));
+    }
   });
   await Promise.all(stops);
 
@@ -289,23 +335,53 @@ async function reconcile(env, { force = false } = {}) {
 }
 
 async function powerTo(env, target) {
+  const nodes = nodesOf(env);
+  const st = await loadStore(env, nodes);
+  const sa = saOf(env, st);
   if (target === "off") {
-    const states = await Promise.all(NODES.map((n) => nodeStatus(env, n, true)));
+    const states = await Promise.all(nodes.map((n) => nodeStatus(env, st, n, true)));
     await Promise.all(
-      NODES.map((n, i) => (BUSY.includes(states[i].status) ? instanceAction(env, n, "stop").catch(() => null) : null))
+      nodes.map((n, i) => (BUSY.includes(states[i].status) ? instanceAction(env.GCP_PROJECT, sa, n, "stop").catch(() => null) : null))
     );
     await setWant(env, { node: "off", since: Date.now(), done: Date.now() });
     return;
   }
 
-  const node = NODES.find((n) => n.id === target);
-  const st = await nodeStatus(env, node, true);
-  const alreadyUp = BUSY.includes(st.status);
+  const node = nodes.find((n) => n.id === target);
+  const st2 = await nodeStatus(env, st, node, true);
+  const alreadyUp = BUSY.includes(st2.status);
 
   await setWant(env, { node: target, since: Date.now(), done: 0, ready: alreadyUp });
-  if (!alreadyUp) await instanceAction(env, node, "start");
+  if (!alreadyUp) await instanceAction(env.GCP_PROJECT, sa, node, "start");
   // 已经在跑的情况可以直接收尾，不必等就绪回报
   if (alreadyUp) await reconcile(env, { force: true });
+}
+
+// ---------- DuckDNS：由 Worker 按 GCP 上的实际公网 IP 维护 ----------
+
+async function dnsSync(env, store) {
+  const duck = store && store.duck && store.duck.token;
+  if (!duck) return;
+  const nodes = nodesOf(env);
+  const states = await Promise.all(nodes.map((n) => nodeStatus(env, store, n, true)));
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const ip = states[i].ip;
+    if (states[i].status !== "RUNNING" || !ip) continue;
+    if ((await env.STATE.get(`dns:${n.id}`)) === ip) continue;
+    const domain = String(n.host || "").replace(/\.duckdns\.org$/i, "");
+    if (!domain || domain === n.host) continue;
+    try {
+      const res = await fetch(
+        `https://www.duckdns.org/update?domains=${encodeURIComponent(domain)}&token=${encodeURIComponent(duck)}&ip=${encodeURIComponent(ip)}`
+      );
+      const txt = (await res.text()).trim();
+      if (txt === "OK") await env.STATE.put(`dns:${n.id}`, ip);
+      else console.error("duckdns update failed", n.id, txt.slice(0, 40));
+    } catch (err) {
+      console.error("duckdns error", n.id, err.message);
+    }
+  }
 }
 
 // ---------- 路由 ----------
@@ -317,15 +393,16 @@ async function handleSub(request, env, token) {
   const quota = quotaBytes(env);
   const traffic = await readTraffic(env, month);
   const total = Object.values(traffic).reduce((s, v) => s + Number((v && v.b) || 0), 0);
+  const store = await loadStore(env, nodesOf(env));
 
-  const entries = subEntries(quota, traffic);
-  const c = creds(env);
-  if (!c.uuid || !c.pbk || !c.sid) {
-    return new Response("missing VLESS credentials (VLESS_UUID / VLESS_PBK / VLESS_SID)", { status: 503 });
+  const entries = subEntries(quota, traffic, nodesOf(env), store);
+  if (!entries.length) {
+    return new Response("no node credentials yet (节点还没回报公钥)", { status: 503 });
   }
   const ua = (request.headers.get("user-agent") || "").toLowerCase();
   const url = new URL(request.url);
   const clash = url.searchParams.get("target") === "clash" || url.searchParams.get("flag") === "clash" || ua.includes("clash");
+  const sni = sniOf(env);
 
   const headers = {
     "cache-control": "no-store",
@@ -334,20 +411,22 @@ async function handleSub(request, env, token) {
   };
 
   if (clash) {
-    return new Response(clashConfig(entries, c), {
+    return new Response(clashConfig(entries, store, sni), {
       headers: { ...headers, "content-type": "text/yaml; charset=utf-8" },
     });
   }
 
-  const body = entries.map((e) => vlessLink(env, e.host, e.name)).join("\n") + "\n";
+  const body =
+    entries
+      .map((e) => vlessLink(credsOf(store, e.node), sni, e.host, e.name))
+      .join("\n") + "\n";
   return new Response(btoa(unescape(encodeURIComponent(body))), {
     headers: { ...headers, "content-type": "text/plain; charset=utf-8" },
   });
 }
 
 async function handleReport(request, env) {
-  const auth = request.headers.get("authorization") || "";
-  if (!safeEqual(auth.replace(/^Bearer\s+/i, ""), env.REPORT_TOKEN)) {
+  if (!safeEqual(bearer(request), env.REPORT_TOKEN)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
@@ -357,7 +436,7 @@ async function handleReport(request, env) {
   } catch {
     return json({ ok: false, error: "bad json" }, 400);
   }
-  const node = NODES.find((n) => n.id === body.node);
+  const node = nodesOf(env).find((n) => n.id === body.node);
   if (!node) return json({ ok: false, error: "unknown node" }, 400);
   const month = String(body.month || "");
   if (!/^\d{4}-\d{2}$/.test(month)) return json({ ok: false, error: "bad month" }, 400);
@@ -372,8 +451,7 @@ async function handleReport(request, env) {
 }
 
 async function handleReady(request, env) {
-  const auth = request.headers.get("authorization") || "";
-  if (!safeEqual(auth.replace(/^Bearer\s+/i, ""), env.REPORT_TOKEN)) {
+  if (!safeEqual(bearer(request), env.REPORT_TOKEN)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
   let body;
@@ -382,14 +460,177 @@ async function handleReady(request, env) {
   } catch {
     return json({ ok: false, error: "bad json" }, 400);
   }
-  const node = NODES.find((n) => n.id === body.node);
+  const node = nodesOf(env).find((n) => n.id === body.node);
   if (!node) return json({ ok: false, error: "unknown node" }, 400);
   await env.STATE.put(`ready:${node.id}`, String(Date.now()));
   return json({ ok: true, node: node.id });
 }
 
+// 节点开机/定时来取自己该用的凭据
+async function handleNodeConfig(request, env) {
+  if (!safeEqual(bearer(request), env.REPORT_TOKEN)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  const url = new URL(request.url);
+  const id = url.searchParams.get("node") || "";
+  const node = nodesOf(env).find((n) => n.id === id);
+  if (!node) return json({ ok: false, error: "unknown node" }, 400);
+
+  const store = await loadStore(env, nodesOf(env));
+  const want = desiredOf(store, id);
+  if (!want) return json({ ok: false, error: "no such node in store" }, 404);
+
+  return json({
+    ok: true,
+    node: id,
+    gen: want.gen,
+    uuid: want.uuid,
+    sid: want.sid,
+    pbk: want.pbk,
+    pending: want.pending,
+    sni: sniOf(env),
+    panel: url.origin,
+  });
+}
+
+// 节点应用完成后回报公钥（私钥永远不出节点）
+async function handleNodeAck(request, env) {
+  if (!safeEqual(bearer(request), env.REPORT_TOKEN)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  const id = String(body.node || "");
+  const nodes = nodesOf(env);
+  if (!nodes.some((n) => n.id === id)) return json({ ok: false, error: "unknown node" }, 400);
+
+  const store = await loadStore(env, nodes);
+  const rec = store.nodes[id];
+  if (!rec) return json({ ok: false, error: "no such node in store" }, 404);
+  if (!store.persistent) return json({ ok: false, error: "密钥库不可写" }, 503);
+
+  const gen = Number(body.gen);
+  const pbk = String(body.pbk || "").trim();
+  let applied = false;
+
+  if (rec.next && gen === Number(rec.next.gen)) {
+    rec.prev = { uuid: rec.uuid, sid: rec.sid, pbk: rec.pbk };
+    rec.uuid = rec.next.uuid;
+    rec.sid = rec.next.sid;
+    rec.gen = rec.next.gen;
+    if (pbk) rec.pbk = pbk;
+    rec.keyGen = Number(rec.keyGen || 0) + 1;
+    delete rec.next;
+    applied = true;
+  } else if (gen === Number(rec.gen)) {
+    const changed = Boolean(pbk) && pbk !== rec.pbk;
+    if (pbk) rec.pbk = pbk;
+    if (changed) rec.keyGen = Number(rec.keyGen || 0) + 1;
+    applied = true;
+  } else {
+    return json(
+      { ok: false, error: "gen mismatch", gen: rec.gen, pending: rec.next ? rec.next.gen : 0 },
+      409
+    );
+  }
+
+  rec.updatedAt = Date.now();
+  if (applied) store.events = [...(store.events || []), { at: Date.now(), action: "ack", node: id, gen: rec.gen }];
+  await saveStore(env, store, ["nodes"]);
+  return json({ ok: true, node: id, gen: rec.gen });
+}
+
+// 轮换：给节点排一套新凭据（UUID + short_id），节点拿到后自己重生 Reality 密钥对
+async function handleRotate(request, env, url) {
+  let body = {};
+  if (request.method === "POST") {
+    try {
+      body = await request.json();
+    } catch {}
+  }
+  const store = await loadStore(env, nodesOf(env));
+  if (!store.persistent) {
+    return json({ ok: false, error: store.broken || "密钥库未初始化（先给 Worker 设置 MASTER_KEY）" }, 503);
+  }
+
+  const nodes = nodesOf(env);
+  const raw = body.nodes || url.searchParams.get("node") || "all";
+  const wanted = String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const all = wanted.includes("all") || !wanted.length;
+  const targets = (all ? nodes.map((n) => n.id) : wanted).filter((id) => store.nodes[id]);
+  if (!targets.length) return json({ ok: false, error: "没有匹配的节点" }, 400);
+
+  const now = Date.now();
+  const rotated = [];
+  for (const id of targets) {
+    const rec = store.nodes[id];
+    const base = rec.next || rec;
+    rec.next = { uuid: newUuid(), sid: newSid(), pbk: "", gen: Number(base.gen) + 1, at: now };
+    rotated.push({ id, gen: rec.next.gen });
+  }
+  store.events = [...(store.events || []), { at: now, action: "rotate", nodes: targets }];
+  await saveStore(env, store, ["nodes"]);
+
+  return json({
+    ok: true,
+    rotated,
+    note: "节点会在 60 秒内取到新凭据并回报公钥；回报后订阅自动切换，订阅地址不变",
+    panel: url.origin,
+  });
+}
+
+async function handleSecret(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  const store = await loadStore(env, nodesOf(env));
+  if (!store.persistent) return json({ ok: false, error: "密钥库未初始化" }, 503);
+
+  const kind = String(body.kind || "");
+  if (kind === "duck") {
+    const token = String(body.token || "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(token)) return json({ ok: false, error: "token 格式不像 DuckDNS 的 UUID" }, 400);
+    store.duck = { token };
+    await saveStore(env, store, ["duck"]);
+    return json({ ok: true, duck: true });
+  }
+  if (kind === "gcp") {
+    let email = String(body.email || "").trim();
+    let key = String(body.key || "").replace(/\\n/g, "\n").trim();
+    if (!email && key.trim().startsWith("{")) {
+      try {
+        const j = JSON.parse(key);
+        email = j.client_email || "";
+        key = j.private_key || "";
+      } catch {
+        return json({ ok: false, error: "服务账号 JSON 解析失败" }, 400);
+      }
+    }
+    if (!email.includes("@") || !key.includes("PRIVATE KEY")) {
+      return json({ ok: false, error: "需要 client_email 和 private_key" }, 400);
+    }
+    store.gcp = { email, key };
+    await saveStore(env, store, ["gcp"]);
+    return json({ ok: true, gcp: email });
+  }
+  return json({ ok: false, error: "kind 只能是 duck / gcp" }, 400);
+}
+
 async function handlePower(request, env) {
-  if (!hasCredentials(env)) return json({ ok: false, error: "未配置 GCP 服务账号" }, 503);
+  const store = await loadStore(env, nodesOf(env));
+  if (!hasCredentials(saOf(env, store))) {
+    return json({ ok: false, error: "未配置 GCP 服务账号" }, 503);
+  }
 
   let body;
   try {
@@ -398,7 +639,7 @@ async function handlePower(request, env) {
     return json({ ok: false, error: "bad json" }, 400);
   }
   const target = String(body.node || "");
-  if (target !== "off" && !NODES.some((n) => n.id === target)) {
+  if (target !== "off" && !nodesOf(env).some((n) => n.id === target)) {
     return json({ ok: false, error: "unknown node" }, 400);
   }
 
@@ -413,7 +654,7 @@ async function handleRequest(request, env, ctx) {
   if (path === "/healthz") return new Response("ok");
 
   if (path === "/agent.sh") {
-    return new Response(AGENT_SH, {
+    return new Response(agentSh(url.origin), {
       headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" },
     });
   }
@@ -424,6 +665,8 @@ async function handleRequest(request, env, ctx) {
 
   if (path === "/api/report" && request.method === "POST") return handleReport(request, env);
   if (path === "/api/ready" && request.method === "POST") return handleReady(request, env);
+  if (path === "/api/node/config") return handleNodeConfig(request, env);
+  if (path === "/api/node/ack" && request.method === "POST") return handleNodeAck(request, env);
 
   if (!authorized(request, env)) {
     const supplied = url.searchParams.get("k");
@@ -446,6 +689,9 @@ async function handleRequest(request, env, ctx) {
 
   if (path === "/api/power" && request.method === "POST") return handlePower(request, env);
 
+  if (path === "/api/rotate") return handleRotate(request, env, url);
+  if (path === "/api/secret" && request.method === "POST") return handleSecret(request, env);
+
   if (path === "/api/reconcile" && request.method === "POST") {
     const done = await reconcile(env, { force: true });
     return json({ ok: true, done: Boolean(done), state: await buildState(env, { force: true }) });
@@ -454,8 +700,9 @@ async function handleRequest(request, env, ctx) {
   if (path === "/") {
     const state = await buildState(env);
     const subUrl = `${url.origin}/sub/${env.SUB_TOKEN}`;
+    const rotateUrl = `${url.origin}/api/rotate?k=${encodeURIComponent(env.DASH_KEY)}`;
     headers.set("content-type", "text/html; charset=utf-8");
-    return new Response(renderPage(state, subUrl), { headers });
+    return new Response(renderPage(state, subUrl, rotateUrl), { headers });
   }
 
   return new Response("not found", { status: 404 });
@@ -472,7 +719,9 @@ export default {
   async scheduled(event, env, ctx) {
     try {
       await env.STATE.put("cron:last", String(Date.now()));
+      const store = await loadStore(env, nodesOf(env));
       await reconcile(env);
+      await dnsSync(env, store);
       await env.STATE.put("cron:err", "");
     } catch (err) {
       await env.STATE.put("cron:err", String((err && err.message) || err));
