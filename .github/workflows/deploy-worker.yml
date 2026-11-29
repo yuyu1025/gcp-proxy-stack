@@ -34,7 +34,6 @@ jobs:
       NODES_JSON: ${{ vars.NODES_JSON }}
       QUOTA_GIB: ${{ vars.QUOTA_GIB }}
       VLESS_SNI: ${{ vars.VLESS_SNI }}
-      HAS_WORKER_SECRETS: ${{ secrets.MASTER_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,8 +57,13 @@ jobs:
         working-directory: worker
         run: python3 render-wrangler.py
 
-      - name: 可选：首次写入 Worker secret
-        if: env.HAS_WORKER_SECRETS == 'true'
+      - name: 部署 Worker
+        if: inputs.dry_run == false
+        working-directory: worker
+        run: npx --yes wrangler@4 deploy
+
+      - name: 可选：写入 Worker secret（需在首次 deploy 之后执行）
+        if: inputs.dry_run == false
         working-directory: worker
         env:
           MASTER_KEY: ${{ secrets.MASTER_KEY }}
@@ -75,8 +79,3 @@ jobs:
               echo "跳过 $name（未配置）"
             fi
           done
-
-      - name: 部署
-        if: inputs.dry_run == false
-        working-directory: worker
-        run: npx --yes wrangler@4 deploy

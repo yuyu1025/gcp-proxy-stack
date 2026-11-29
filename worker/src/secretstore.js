@@ -15,7 +15,7 @@ function b64ToBytes(s) {
   return out;
 }
 
-function bytesToB64(bytes) {
+export function bytesToB64(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let s = "";
   for (let i = 0; i < arr.length; i += 0x8000) {
@@ -83,10 +83,10 @@ export const newSid = () => {
 };
 
 function blank() {
-  return { v: 2, nodes: {}, gcp: null, duck: null, events: [] };
+  return { v: 2, nodes: {}, gcp: null, duck: null, events: [], persistent: false, broken: "" };
 }
 
-// 老部署的兜底：从 VLESS_* / GCP_SA_* / DUCK_TOKEN 这些 Worker secret 拼一份内存库
+// 老部署的兜底：从 VLESS_* / GCP_SA_* / DUCK_TOKEN 这些 Worker secret 拼一份内存种子
 function fromEnv(env, nodes) {
   const st = blank();
   const uuid = env.VLESS_UUID;
@@ -97,89 +97,128 @@ function fromEnv(env, nodes) {
   }
   if (env.GCP_SA_EMAIL && env.GCP_SA_KEY) st.gcp = { email: env.GCP_SA_EMAIL, key: env.GCP_SA_KEY };
   if (env.DUCK_TOKEN) st.duck = { token: env.DUCK_TOKEN };
-  st.persistent = false;
   return st;
 }
 
 function fill(st, nodes) {
+  let added = false;
   for (const n of nodes) {
     if (!st.nodes[n.id]) {
       st.nodes[n.id] = { uuid: newUuid(), sid: newSid(), pbk: "", gen: 1, keyGen: 0, updatedAt: 0 };
+      added = true;
     }
   }
+  st._added = added;
   return st;
 }
 
 export async function loadStore(env, nodes) {
   const st = fromEnv(env, nodes);
-  let found = false;
-  try {
-    const [nb, gb, db] = await Promise.all([
-      readBlob(env, K.nodes),
-      readBlob(env, K.gcp),
-      readBlob(env, K.duck),
-    ]);
-    if (nb && nb.ct) {
+  let foundNodes = false;
+  let foundAny = false;
+  const brokenParts = [];
+
+  const [nb, gb, db] = await Promise.all([
+    readBlob(env, K.nodes),
+    readBlob(env, K.gcp),
+    readBlob(env, K.duck),
+  ]);
+
+  // 按区独立解密：单个分区损坏不会阻断其余分区的读取
+  if (nb && nb.ct) {
+    try {
       const v = await unseal(env, nb);
       if (v && v.nodes) {
         st.nodes = v.nodes;
         st.events = v.events || [];
-        found = true;
+        foundNodes = true;
+        foundAny = true;
       }
+    } catch (err) {
+      console.error("密钥库 nodes 区解密失败：", err.message);
+      brokenParts.push(`nodes: ${err.message}`);
     }
-    if (gb && gb.ct) {
-      const v = await unseal(env, gb);
-      if (v) {
-        st.gcp = v;
-        found = true;
-      }
-    }
-    if (db && db.ct) {
-      const v = await unseal(env, db);
-      if (v) {
-        st.duck = v;
-        found = true;
-      }
-    }
+  }
 
-    // 旧版单块存储：读出来顺手迁到分区结构
-    if (!found) {
-      const legacy = await readBlob(env, K.legacy);
-      if (legacy && legacy.ct) {
+  if (gb && gb.ct) {
+    try {
+      const v = await unseal(env, gb);
+      if (v && v.email && v.key) st.gcp = v;
+      foundAny = true;
+    } catch (err) {
+      console.error("密钥库 gcp 区解密失败：", err.message);
+      brokenParts.push(`gcp: ${err.message}`);
+    }
+  }
+
+  if (db && db.ct) {
+    try {
+      const v = await unseal(env, db);
+      if (v && v.token) st.duck = v;
+      foundAny = true;
+    } catch (err) {
+      console.error("密钥库 duck 区解密失败：", err.message);
+      brokenParts.push(`duck: ${err.message}`);
+    }
+  }
+
+  // 旧版单块存储：读出来顺手迁到分区结构
+  if (!foundAny && !brokenParts.length) {
+    const legacy = await readBlob(env, K.legacy);
+    if (legacy && legacy.ct) {
+      try {
         const v = await unseal(env, legacy);
         if (v && v.nodes) {
           st.nodes = v.nodes;
           st.events = v.events || [];
-          if (v.gcp) st.gcp = v.gcp;
-          if (v.duck) st.duck = v.duck;
-          found = true;
+          if (v.gcp && v.gcp.email && v.gcp.key) st.gcp = v.gcp;
+          if (v.duck && v.duck.token) st.duck = v.duck;
+          foundNodes = true;
+          foundAny = true;
           st.migrated = true;
+          fill(st, nodes);
           await saveStore(env, st, ["nodes", "gcp", "duck"]);
+          return st;
         }
+      } catch (err) {
+        console.error("旧密钥库解密失败：", err.message);
+        brokenParts.push(`legacy: ${err.message}`);
       }
     }
-  } catch (err) {
-    console.error("密钥库读取失败：", err.message);
-    st.broken = err.message;
-    return fill(st, nodes);
   }
 
-  if (found) {
+  if (brokenParts.length) {
+    st.broken = `密钥库解不开（${brokenParts.join("; ")}）`;
+  }
+
+  fill(st, nodes);
+
+  if (foundNodes) {
     st.persistent = true;
-    return fill(st, nodes);
+    // 如果 NODES_JSON 新增了节点，补写一次 nodes 区，避免新节点每次拿到随机凭据
+    if (st._added && hasMasterKey(env)) {
+      await saveStore(env, st, ["nodes"]).catch((err) => {
+        console.error("补写新增节点凭据失败：", err.message);
+      });
+    }
+    return st;
   }
 
-  // 全新部署：用环境变量里的种子建库
-  if (hasMasterKey(env) && Object.keys(st.nodes).length) {
+  // 全新部署（KV 为空且无解密异常）：生成初始节点凭据并加密落盘
+  if (!st.broken && hasMasterKey(env)) {
     try {
-      await saveStore(env, st, ["nodes", "gcp", "duck"]);
+      const parts = ["nodes"];
+      if (st.gcp) parts.push("gcp");
+      if (st.duck) parts.push("duck");
+      await saveStore(env, st, parts);
       st.persistent = true;
       st.migrated = true;
     } catch (err) {
       st.broken = err.message;
     }
   }
-  return fill(st, nodes);
+
+  return st;
 }
 
 // parts 指定只写哪几个区，避免不同区的读改写互相覆盖
@@ -196,7 +235,7 @@ export async function saveStore(env, st, parts = ["nodes", "gcp", "duck"]) {
     jobs.push(env.STATE.put(K.duck, JSON.stringify(await seal(env, st.duck || {}))));
   }
   await Promise.all(jobs);
-  st.persistent = true;
+  if (parts.includes("nodes")) st.persistent = true;
   return st;
 }
 

@@ -3,7 +3,7 @@
 const SCOPE = "https://www.googleapis.com/auth/compute";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 
-let tokenCache = { id: "", value: "", exp: 0 };
+let tokenCache = { email: "", key: "", value: "", exp: 0 };
 
 function b64url(bytes) {
   let s = "";
@@ -35,8 +35,9 @@ async function importPrivateKey(pem) {
 
 export async function accessToken(sa) {
   const now = Math.floor(Date.now() / 1000);
-  const id = `${sa.email}:${(sa.key || "").length}`;
-  if (tokenCache.id === id && tokenCache.value && tokenCache.exp - 120 > now) return tokenCache.value;
+  if (tokenCache.email === sa.email && tokenCache.key === sa.key && tokenCache.value && tokenCache.exp - 120 > now) {
+    return tokenCache.value;
+  }
 
   const header = b64urlText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claim = b64urlText(
@@ -68,7 +69,7 @@ export async function accessToken(sa) {
     throw new Error(`gcp token: ${res.status} ${(await res.text()).slice(0, 180)}`);
   }
   const data = await res.json();
-  tokenCache = { id, value: data.access_token, exp: now + (data.expires_in || 3600) };
+  tokenCache = { email: sa.email, key: sa.key, value: data.access_token, exp: now + (data.expires_in || 3600) };
   return tokenCache.value;
 }
 

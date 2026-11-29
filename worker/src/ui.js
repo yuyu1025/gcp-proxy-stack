@@ -25,6 +25,7 @@ const STYLE = `
 
   .banner{display:flex;align-items:center;gap:10px;margin:-8px 0 22px;padding:11px 15px;border-radius:12px;
     border:1px solid rgba(251,191,36,.28);background:rgba(251,191,36,.08);color:#fcd34d;font-size:13px}
+  .banner.err{border-color:rgba(251,113,133,.32);background:rgba(251,113,133,.10);color:#fda4af;margin:0 0 14px}
   .banner[hidden]{display:none}
   .banner b{color:#fde68a;font-weight:600}
   .banner .spin{width:12px;height:12px;border-radius:50%;border:2px solid rgba(251,191,36,.3);border-top-color:#fbbf24;animation:sp .8s linear infinite;flex:none}
@@ -118,16 +119,32 @@ const STYLE = `
   }
 `;
 
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeJson(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 function card(n, quota) {
   const pct = quota ? Math.min(100, (n.bytes / quota) * 100) : 0;
   const quotaGb = Math.round(quota / 1024 ** 3);
-  return `<article class="node" data-id="${n.id}">
+  return `<article class="node" data-id="${esc(n.id)}">
       <div class="nhead">
         <div style="display:flex;gap:10px;align-items:flex-start">
-          <span class="flag">${n.flag}</span>
+          <span class="flag">${esc(n.flag)}</span>
           <div>
-            <div class="nname">${n.name}</div>
-            <div class="nhost">${n.host}</div>
+            <div class="nname">${esc(n.name)}</div>
+            <div class="nhost">${esc(n.host)}</div>
           </div>
         </div>
         <span class="pill" data-role="pill"><i></i><span data-role="statustext">-</span></span>
@@ -136,8 +153,8 @@ function card(n, quota) {
       <div class="nbar"><div data-role="bar" style="width:${pct.toFixed(2)}%"></div></div>
       <div class="nleft"><span>本区剩余</span><b data-role="nleft">-</b></div>
       <div class="acts">
-        <button class="btn primary" data-role="power" data-node="${n.id}">启动</button>
-        <button class="btn ghost" data-role="copy" data-link="${n.link}">复制链接</button>
+        <button class="btn primary" data-role="power" data-node="${esc(n.id)}">启动</button>
+        <button class="btn ghost" data-role="copy" data-link="${esc(n.link)}"${n.link ? "" : " disabled"}>复制链接</button>
       </div>
     </article>`;
 }
@@ -147,11 +164,12 @@ export function renderPage(state, subUrl, rotateUrl) {
   const genCells = state.nodes
     .map((n) => {
       const s = (sec.nodes || {})[n.id] || {};
-      const pend = s.pendingGen ? `<em>→ ${s.pendingGen} 待生效</em>` : "";
-      return `<div class="cell"><div class="k">${n.cn}</div><div class="v">gen ${s.gen || "-"}${pend}</div></div>`;
+      const pend = s.pendingGen ? `<em>→ ${esc(s.pendingGen)} 待生效</em>` : "";
+      const keyState = s.hasKey ? "" : "<em>待节点回报公钥</em>";
+      return `<div class="cell" data-gen-id="${esc(n.id)}"><div class="k">${esc(n.cn)}</div><div class="v">gen ${esc(s.gen || "-")}${pend || keyState}</div></div>`;
     })
     .join("");
-  const chip = (ok, text) => `<span class="pill ${ok ? "ok" : "bad"}"><i></i>${text}</span>`;
+  const chip = (id, ok, text) => `<span class="pill ${ok ? "ok" : "bad"}" data-chip="${esc(id)}"><i></i><span>${esc(text)}</span></span>`;
   const quota = state.quota;
   const totalQuota = state.quotaTotal || quota * state.nodes.length;
   const usedGb = state.total / 1024 ** 3;
@@ -178,7 +196,7 @@ export function renderPage(state, subUrl, rotateUrl) {
   <header>
     <div class="brand"><span class="dot"></span>GCP 节点控制台</div>
     <div class="meta">
-      <span class="chip" id="month">${state.month}</span>
+      <span class="chip" id="month">${esc(state.month)}</span>
       <button id="refresh">刷新</button>
     </div>
   </header>
@@ -187,9 +205,9 @@ export function renderPage(state, subUrl, rotateUrl) {
 
   <section class="hero">
     <div>
-      <div class="label">本月已用 · 三地合计（每区 ${perQuotaGb.toFixed(0)} GB）</div>
+      <div class="label">本月已用 · ${state.nodes.length} 地合计（每区 ${perQuotaGb.toFixed(0)} GB）</div>
       <div class="big"><span id="used">${usedGb.toFixed(2)}</span><span class="unit">GB</span></div>
-      <div class="subline">剩余 <b id="left">${leftGb.toFixed(1)}</b> GB　/　总配额 <b id="quota">${totalQuotaGb.toFixed(0)}</b> GB（3 × ${perQuotaGb.toFixed(0)}）</div>
+      <div class="subline">剩余 <b id="left">${leftGb.toFixed(1)}</b> GB　/　总配额 <b id="quota">${totalQuotaGb.toFixed(0)}</b> GB（${state.nodes.length} × ${perQuotaGb.toFixed(0)}）</div>
       <div class="bar"><div class="fill" id="fill" style="width:${pct.toFixed(2)}%"></div></div>
       <div class="pct" id="pct">${pct.toFixed(1)}% · 超出后 Standard 层级按 $0.11/GB 计费</div>
     </div>
@@ -208,12 +226,12 @@ export function renderPage(state, subUrl, rotateUrl) {
   <section class="subbox">
     <h2>订阅地址</h2>
     <div class="subrow">
-      <input id="suburl" readonly value="${subUrl}">
+      <input id="suburl" readonly value="${esc(subUrl)}">
       <button class="btn ghost" id="copysub">复制</button>
       <a id="import" href="#">导入 Shadowrocket</a>
     </div>
     <p class="tip">
-      订阅固定包含 6 个入口：三个地区各有「固定名」和「剩余流量名」两条，指向同一台机器。切地区只需要在面板点一下，
+      订阅固定包含 ${state.nodes.length * 2} 个入口：每个地区各有「固定名」和「剩余流量名」两条，指向同一台机器。切地区只需要在面板点一下，
       客户端里已经有的节点直接选中即可，<b>不用重新导入订阅</b>；新机器起来后才关旧机器，切换期间不断线。
     </p>
     <p class="tip">
@@ -228,15 +246,16 @@ export function renderPage(state, subUrl, rotateUrl) {
 
   <section class="subbox" style="margin-top:16px">
     <h2>密钥库与轮换</h2>
-    <div class="chips">
-      ${chip(Boolean(sec.encrypted), sec.encrypted ? "加密密钥库已启用" : "密钥库未启用")}
-      ${chip(Boolean(sec.masterKey), sec.masterKey ? "主密钥已配置" : "缺少 MASTER_KEY")}
-      ${chip(Boolean(sec.gcpFromStore), sec.gcpFromStore ? "GCP 服务账号在库里" : "GCP 服务账号未入库")}
-      ${chip(Boolean(sec.duck), sec.duck ? "DuckDNS 由面板维护" : "DuckDNS 未接管")}
+    <div class="banner err" id="sec-broken"${sec.broken ? "" : " hidden"}>${esc(sec.broken)}</div>
+    <div class="chips" id="sec-chips">
+      ${chip("enc", Boolean(sec.encrypted), sec.encrypted ? "加密密钥库已启用" : "密钥库未启用")}
+      ${chip("mk", Boolean(sec.masterKey), sec.masterKey ? "主密钥已配置" : "缺少 MASTER_KEY")}
+      ${chip("gcp", Boolean(sec.gcpFromStore), sec.gcpFromStore ? "GCP 服务账号在库里" : "GCP 服务账号未入库")}
+      ${chip("duck", Boolean(sec.duck), sec.duck ? "DuckDNS 由面板维护" : "DuckDNS 未接管")}
     </div>
-    <div class="genrow">${genCells}</div>
+    <div class="genrow" id="genrow">${genCells}</div>
     <div class="subrow">
-      <input id="roturl" readonly value="${rotateUrl}">
+      <input id="roturl" readonly value="${esc(rotateUrl)}">
       <button class="btn ghost" id="copyrot">复制轮换链接</button>
     </div>
     <div class="acts" style="margin-top:12px">
@@ -247,7 +266,7 @@ export function renderPage(state, subUrl, rotateUrl) {
       节点凭据（UUID、short_id、Reality 公钥）加密存在 KV 里，主密钥只在 Worker secret 中。
       Reality <b>私钥只存在于节点本地</b>，面板拿不到，因此轮换 = 节点自己重生成密钥对再把公钥报上来。
       轮换后节点 60 秒内自动生效，订阅内容随之切换 —— <b>订阅地址不变，但客户端要刷新一次订阅</b>。
-      链接可直接 GET 触发：<code>/api/rotate?k=…&amp;node=tw</code>，<code>node=all</code> 表示全部。
+      链接可直接 GET 触发（需带 <code>?k=</code>）：<code>/api/rotate?k=…&amp;node=tw</code>，<code>node=all</code> 表示全部。
     </p>
     <details class="adv">
       <summary>写入 GCP 服务账号 / DuckDNS token（加密存进 KV，不再用 Worker secret）</summary>
@@ -266,7 +285,7 @@ export function renderPage(state, subUrl, rotateUrl) {
 <div id="toast"></div>
 
 <script>
-var S = ${JSON.stringify(state)};
+var S = ${safeJson(state)};
 var SUB = document.getElementById('suburl').value;
 
 function fmt(bytes){
@@ -292,6 +311,19 @@ function toast(msg){
   clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove('show'); }, 2200);
 }
 function level(p){ return p >= 90 ? 'danger' : (p >= 70 ? 'warn' : ''); }
+function setChip(id, ok, text){
+  var el = document.querySelector('#sec-chips [data-chip="'+id+'"]');
+  if(!el) return;
+  el.className = 'pill ' + (ok ? 'ok' : 'bad');
+  var sp = el.querySelector('span');
+  if(sp) sp.textContent = text;
+}
+function b64Utf8(str){
+  var bytes = new TextEncoder().encode(str);
+  var bin = '';
+  for(var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
 
 function render(s){
   S = s;
@@ -334,14 +366,46 @@ function render(s){
     bar.style.width = bp.toFixed(2) + '%';
     bar.className = level(bp);
 
+    var copyBtn = el.querySelector('[data-role="copy"]');
+    if(copyBtn){
+      copyBtn.setAttribute('data-link', n.link || '');
+      copyBtn.disabled = !n.link;
+    }
+
     var btn = el.querySelector('[data-role="power"]');
-    btn.setAttribute('data-link', n.link);
     var sw = s.switching && s.switching.node === n.id;
     if(n.status === 'RUNNING'){ btn.textContent = '当前节点'; btn.disabled = true; }
     else if(sw || n.status === 'PROVISIONING' || n.status === 'STAGING' || n.status === 'STOPPING'){
       btn.textContent = '切换中…'; btn.disabled = true;
     }
     else { btn.textContent = '切换到这里'; btn.disabled = false; }
+  });
+
+  // 同步更新密钥库状态、异常告警和各节点凭据代次
+  var sec = s.secrets || {};
+  var brokenEl = document.getElementById('sec-broken');
+  if(brokenEl){
+    brokenEl.textContent = sec.broken || '';
+    brokenEl.hidden = !sec.broken;
+  }
+  setChip('enc', Boolean(sec.encrypted), sec.encrypted ? '加密密钥库已启用' : '密钥库未启用');
+  setChip('mk', Boolean(sec.masterKey), sec.masterKey ? '主密钥已配置' : '缺少 MASTER_KEY');
+  setChip('gcp', Boolean(sec.gcpFromStore), sec.gcpFromStore ? 'GCP 服务账号在库里' : 'GCP 服务账号未入库');
+  setChip('duck', Boolean(sec.duck), sec.duck ? 'DuckDNS 由面板维护' : 'DuckDNS 未接管');
+  s.nodes.forEach(function(n){
+    var cell = document.querySelector('#genrow [data-gen-id="'+n.id+'"] .v');
+    if(!cell) return;
+    var sn = (sec.nodes || {})[n.id] || {};
+    cell.textContent = 'gen ' + (sn.gen || '-');
+    if(sn.pendingGen){
+      var em = document.createElement('em');
+      em.textContent = '→ ' + sn.pendingGen + ' 待生效';
+      cell.appendChild(em);
+    } else if(!sn.hasKey){
+      var em2 = document.createElement('em');
+      em2.textContent = '待节点回报公钥';
+      cell.appendChild(em2);
+    }
   });
 
   document.getElementById('online').textContent = online + ' / ' + s.nodes.length;
@@ -355,7 +419,14 @@ function render(s){
       ? '新节点已就绪，正在关闭旧节点…'
       : '新节点启动中（约 40 秒），旧节点继续服务，不断线';
     banner.hidden = false;
-    banner.innerHTML = '<span class="spin"></span><b>正在切换到 ' + (t ? t.name : s.switching.node) + '</b>' + txt;
+    banner.textContent = '';
+    var sp = document.createElement('span');
+    sp.className = 'spin';
+    var b = document.createElement('b');
+    b.textContent = '正在切换到 ' + (t ? t.name : s.switching.node);
+    banner.appendChild(sp);
+    banner.appendChild(b);
+    banner.appendChild(document.createTextNode(' ' + txt));
   } else {
     banner.hidden = true;
   }
@@ -406,6 +477,7 @@ async function power(id){
 }
 
 function copy(text, label){
+  if(!text){ toast('该节点尚未回报公钥'); return; }
   var done = function(){ toast((label || '已复制') ); };
   if(navigator.clipboard && window.isSecureContext){
     navigator.clipboard.writeText(text).then(done, function(){ fallback(); });
@@ -427,11 +499,11 @@ document.querySelectorAll('[data-role="copy"]').forEach(function(b){
 document.getElementById('copysub').addEventListener('click', function(){ copy(SUB, '订阅地址已复制'); });
 document.getElementById('refresh').addEventListener('click', function(){ refresh(true); });
 document.getElementById('kill').addEventListener('click', function(){
-  if(confirm('关闭全部三个节点？')) power('off');
+  if(confirm('关闭全部节点？')) power('off');
 });
 document.getElementById('import').addEventListener('click', function(e){
   e.preventDefault();
-  var b64 = btoa(SUB);
+  var b64 = b64Utf8(SUB);
   location.href = 'shadowrocket://add/sub://' + b64 + '?remark=GCP-Proxy';
 });
 
@@ -456,7 +528,7 @@ document.getElementById('rotlive').addEventListener('click', function(){
   rotate(ids, '运行中的节点');
 });
 document.getElementById('rotall').addEventListener('click', function(){
-  rotate(S.nodes.map(function(n){ return n.id; }), '全部三个地区');
+  rotate(S.nodes.map(function(n){ return n.id; }), '全部节点');
 });
 document.getElementById('copyrot').addEventListener('click', function(){
   copy(document.getElementById('roturl').value, '轮换链接已复制');

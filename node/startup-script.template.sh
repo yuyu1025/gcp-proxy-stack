@@ -41,22 +41,31 @@ mkdir -p /etc/sing-box
 # ---------- 3. 节点代理：取凭据、生成密钥对、写配置、起服务、上报流量 ----------
 if curl -fsSL --retry 3 --max-time 30 "${PANEL_URL}/agent.sh" -o /usr/local/bin/proxy-agent-install.sh; then
   bash /usr/local/bin/proxy-agent-install.sh "$PANEL_URL" || echo "agent install failed"
-  systemctl enable --now sing-box 2>/dev/null || true
-  systemctl restart sing-box 2>/dev/null || true
-  sleep 3
-  systemctl is-active sing-box
+  if ! systemctl is-active --quiet sing-box && [ -s /etc/sing-box/config.json ]; then
+    systemctl enable --now sing-box 2>/dev/null || true
+    sleep 2
+  fi
+  systemctl is-active sing-box || true
 else
   echo "agent install skipped (panel unreachable)"
 fi
 
 # ---------- 4. 就绪回报（面板据此在"新机就绪后"再关旧机） ----------
 REPORT_TOKEN=$(meta report-token || true)
-INST_NAME=$(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name" || true)
-NODE_ID=$(printf '%s' "$INST_NAME" | sed -E 's/^gcp-//; s/-proxy$//')
-if [ -n "$REPORT_TOKEN" ] && [ -n "$NODE_ID" ] && systemctl is-active --quiet sing-box; then
-  curl -fsS --max-time 15 -X POST "${PANEL_URL}/api/ready" \
-    -H "authorization: Bearer $REPORT_TOKEN" -H 'content-type: application/json' \
-    -d "{\"node\":\"$NODE_ID\"}" || true
+NODE_ID=$(meta node-id || true)
+if [ -z "$NODE_ID" ]; then
+  INST_NAME=$(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name" || true)
+  NODE_ID=$(printf '%s' "$INST_NAME" | sed -E 's/^gcp-//; s/-proxy$//')
 fi
 
-echo "BOOTSTRAP_DONE"
+if systemctl is-active --quiet sing-box; then
+  if [ -n "$REPORT_TOKEN" ] && [ -n "$NODE_ID" ]; then
+    READY_BODY=$(jq -n --arg node "$NODE_ID" '{node:$node}')
+    curl -fsS --max-time 15 -X POST "${PANEL_URL}/api/ready" \
+      -H "authorization: Bearer $REPORT_TOKEN" -H 'content-type: application/json' \
+      -d "$READY_BODY" || true
+  fi
+  echo "BOOTSTRAP_DONE"
+else
+  echo "BOOTSTRAP_INCOMPLETE (sing-box not active)"
+fi

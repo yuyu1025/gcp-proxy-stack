@@ -84,7 +84,7 @@ case "${1:-status}" in
     wait_running "$inst" "$zone" || { echo "启动超时"; exit 1; }
     ip=$(ip_of "$inst" "$zone")
     echo "已启动 $inst  →  $ip"
-    # 等节点开机脚本把 DDNS 记录改成新 IP
+    # 等 Worker Cron 把 DDNS 记录同步到新 IP
     now=""
     for _ in $(seq 1 30); do
       now=$(dig +short "$domain" @1.1.1.1 | head -1)

@@ -1,10 +1,12 @@
 #!/bin/bash
-# 节点代理安装器 —— 由面板下发：bash install.sh https://你的面板域名
+# 节点代理安装器 —— 由面板下发：
+#   curl -fsSL https://你的面板域名/agent.sh | sudo bash
+#   或：bash install.sh https://你的面板域名
 # 装两件事：流量上报 + 凭据同步（UUID/short_id 从面板取，Reality 密钥对在节点本地生成并保存）
 set -euo pipefail
 
-PANEL="${1:-}"
-if [ -z "$PANEL" ]; then
+PANEL="${1:-__PANEL_ORIGIN__}"
+if [ -z "$PANEL" ] || [ "$PANEL" = "__PANEL_ORIGIN__" ]; then
   echo "用法: bash install.sh <面板地址，例如 https://gcp.example.com>" >&2
   exit 1
 fi
@@ -13,12 +15,16 @@ PANEL="${PANEL%/}"
 META="http://metadata.google.internal/computeMetadata/v1/instance"
 meta() { curl -s -f -H "Metadata-Flavor: Google" "$META/$1" 2>/dev/null || true; }
 
-NAME=$(meta name)
-NODE=$(printf '%s' "$NAME" | sed -E 's/^gcp-//; s/-proxy$//')
+# 优先读显式 node-id metadata，未配置时回退按 gcp-<id>-proxy 实例名推导
+NODE=$(meta attributes/node-id)
+if [ -z "$NODE" ]; then
+  NAME=$(meta name)
+  NODE=$(printf '%s' "$NAME" | sed -E 's/^gcp-//; s/-proxy$//')
+fi
 TOKEN=$(meta attributes/report-token)
 
 if [ -z "$NODE" ] || [ -z "$TOKEN" ]; then
-  echo "缺少实例名或 report-token metadata（report-token 需要建实例时写进 metadata）" >&2
+  echo "缺少节点标识或 report-token metadata（建实例时写进 node-id / report-token metadata）" >&2
   exit 1
 fi
 
@@ -28,11 +34,11 @@ command -v sing-box >/dev/null 2>&1 || { echo "需要先装好 sing-box" >&2; ex
 
 mkdir -p /etc/sing-box /var/lib/proxy-agent /var/log
 umask 077
-cat > /etc/proxy-agent.conf <<EOF
-PANEL="$PANEL"
-TOKEN="$TOKEN"
-NODE="$NODE"
-EOF
+{
+  printf 'PANEL=%q\n' "$PANEL"
+  printf 'TOKEN=%q\n' "$TOKEN"
+  printf 'NODE=%q\n' "$NODE"
+} > /etc/proxy-agent.conf
 chmod 600 /etc/proxy-agent.conf
 
 cat > /usr/local/bin/proxy-agent.sh <<'EOS'
@@ -40,6 +46,7 @@ cat > /usr/local/bin/proxy-agent.sh <<'EOS'
 # 节点代理：每 60 秒跑一次；流量每约 5 分钟上报一次
 set -u
 [ -r /etc/proxy-agent.conf ] || exit 0
+# shellcheck disable=SC1091
 . /etc/proxy-agent.conf
 CFG=/etc/sing-box/config.json
 KEY=/etc/sing-box/reality.key
@@ -66,9 +73,11 @@ if [ $((NOW - LAST)) -ge 280 ]; then
   [ "${OLD_MONTH:-}" != "$MONTH" ] && TOTAL=0 && PREV=0
   if [ "$CUR" -ge "$PREV" ]; then TOTAL=$((TOTAL + CUR - PREV)); else TOTAL=$((TOTAL + CUR)); fi
   printf '%s %s %s\n' "$MONTH" "$TOTAL" "$CUR" > "$STATE"
+  REPORT_BODY=$(jq -n --arg node "$NODE" --arg month "$MONTH" --argjson bytes "$TOTAL" \
+    '{node:$node,month:$month,bytes:$bytes}')
   if curl -fsS --max-time 15 -X POST "$PANEL/api/report" \
     -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-    -d "{\"node\":\"$NODE\",\"month\":\"$MONTH\",\"bytes\":$TOTAL}" >/dev/null 2>&1; then
+    -d "$REPORT_BODY" >/dev/null 2>&1; then
     printf '%s\n' "$NOW" > "$STAMP"
   else
     log "report failed"
@@ -87,7 +96,11 @@ GEN=$(J .gen); UUID=$(J .uuid); SID=$(J .sid); SNI=$(J .sni)
 [ -z "$SNI" ] && SNI=www.apple.com
 
 LOCAL=$(cat "$GENF" 2>/dev/null || echo 0)
-if [ "$LOCAL" != "$GEN" ]; then
+CUR_UUID=$(jq -r '.inbounds[0].users[0].uuid // empty' "$CFG" 2>/dev/null || true)
+CUR_SID=$(jq -r '.inbounds[0].tls.reality.short_id[0] // empty' "$CFG" 2>/dev/null || true)
+
+# 比对代次 + 实际 UUID/SID：即使换 MASTER_KEY 重建库导致 gen 从 1 重计，也能可靠触发轮换
+if [ "$LOCAL" != "$GEN" ] || [ "$CUR_UUID" != "$UUID" ] || [ "$CUR_SID" != "$SID" ] || [ ! -s "$KEY" ]; then
   KP=$(sing-box generate reality-keypair 2>/dev/null) || { log "keypair generation failed"; exit 1; }
   PRIV=$(printf '%s\n' "$KP" | awk -F': *' '/PrivateKey/{print $2}')
   PBK=$(printf '%s\n' "$KP" | awk -F': *' '/PublicKey/{print $2}')
@@ -114,7 +127,7 @@ if [ "$LOCAL" != "$GEN" ]; then
 
   [ -f "$CFG" ] && cp -a "$CFG" "$CFG.bak"
   umask 077
-  printf '{"priv":"%s","pbk":"%s"}\n' "$PRIV" "$PBK" > "$KEY.new"
+  jq -n --arg priv "$PRIV" --arg pbk "$PBK" '{priv:$priv,pbk:$pbk}' > "$KEY.new"
   install -m 600 "$TMP" "$CFG"
   mv "$KEY.new" "$KEY"
   rm -f "$TMP" "$ACKF"
@@ -128,12 +141,18 @@ fi
 ACKED=$(cat "$ACKF" 2>/dev/null || echo "")
 if [ "$ACKED" != "$GEN" ]; then
   PBK=$(jq -r '.pbk // empty' "$KEY" 2>/dev/null)
-  if [ -n "$PBK" ] && curl -fsS --max-time 15 -X POST "$PANEL/api/node/ack" \
-    -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-    -d "{\"node\":\"$NODE\",\"gen\":$GEN,\"pbk\":\"$PBK\"}" >/dev/null 2>&1; then
-    printf '%s\n' "$GEN" > "$ACKF"
+  if [ -n "$PBK" ]; then
+    ACK_BODY=$(jq -n --arg node "$NODE" --argjson gen "$GEN" --arg pbk "$PBK" \
+      '{node:$node,gen:$gen,pbk:$pbk}')
+    if curl -fsS --max-time 15 -X POST "$PANEL/api/node/ack" \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d "$ACK_BODY" >/dev/null 2>&1; then
+      printf '%s\n' "$GEN" > "$ACKF"
+    else
+      log "ack failed (gen $GEN)"
+    fi
   else
-    log "ack failed (gen $GEN)"
+    log "ack skipped: empty pbk (gen $GEN)"
   fi
 fi
 EOS

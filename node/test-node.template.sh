@@ -1,8 +1,17 @@
 #!/bin/bash
-# 在节点上做的端到端自检（模板）。由 render.sh 生成 test-node.sh。
-# 凭据从节点本地的配置与密钥文件读，不需要再从外面传私钥进来。
-# 用法：gcloud compute ssh <inst> --zone=<zone> --tunnel-through-iap --command="sudo bash -s" < test-node.sh
-set -e
+# 在节点上做的端到端自检脚本（不含密钥，直接读节点本地配置与公钥文件）。
+# 用法：gcloud compute ssh <inst> --zone=<zone> --tunnel-through-iap --command="sudo bash -s" < test-node.template.sh
+set -euo pipefail
+
+TMP_CFG=$(mktemp /tmp/sb-test-XXXXXX.json)
+TMP_LOG=$(mktemp /tmp/sb-test-XXXXXX.log)
+CPID=""
+cleanup() {
+  [ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true
+  rm -f "$TMP_CFG" "$TMP_LOG"
+}
+trap cleanup EXIT
+
 echo "== version =="; sing-box version | head -3
 echo "== bbr =="; sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 echo "== config check =="; sing-box check -c /etc/sing-box/config.json && echo CONFIG_OK
@@ -23,14 +32,14 @@ jq -n --arg u "$UUID" --arg s "$SNI" --arg p "$PBK" --arg i "$SID" '{
     tls: { enabled: true, server_name: $s, utls: { enabled: true, fingerprint: "chrome" },
            reality: { enabled: true, public_key: $p, short_id: $i } }
   }]
-}' > /tmp/client.json
+}' > "$TMP_CFG"
 
-sing-box run -c /tmp/client.json > /tmp/client.log 2>&1 &
+sing-box run -c "$TMP_CFG" > "$TMP_LOG" 2>&1 &
 CPID=$!
 sleep 4
 echo "== through-proxy test =="
 curl -s --max-time 20 --socks5-hostname 127.0.0.1:11080 https://ipinfo.io/json | head -20 || echo CURL_FAIL
 echo
 echo "== direct egress ip =="; curl -s --max-time 10 https://ipinfo.io/ip
-kill $CPID 2>/dev/null
-echo "== client log =="; tail -5 /tmp/client.log
+echo
+echo "== client log =="; tail -5 "$TMP_LOG"
