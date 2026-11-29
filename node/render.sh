@@ -1,6 +1,6 @@
 #!/bin/bash
 # 从 config.sh（或环境变量）取面板地址，渲染出开机脚本与自检脚本。
-#   ./render.sh                        # 读 gcp-proxy/config.sh
+#   ./render.sh                        # 读 node/config.sh
 #   PANEL_URL=https://x ./render.sh    # 也可以用环境变量覆盖
 #
 # 注意：脚本里已经不再有 UUID / Reality 私钥这些内容 —— 凭据由节点开机时向面板取，

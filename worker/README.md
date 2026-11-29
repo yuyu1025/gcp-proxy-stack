@@ -115,7 +115,7 @@ curl "https://<面板>/api/rotate?k=<DASH_KEY>&node=all"   # 或 node=tw
 ## 部署
 
 ```bash
-cd cf-proxy-worker
+cd worker
 CLOUDFLARE_ACCOUNT_ID=<cloudflare-account-id> npx wrangler@latest deploy
 ```
 

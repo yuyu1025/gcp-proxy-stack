@@ -57,7 +57,7 @@ $10 赠金覆盖后自费 ≈ $0–1/月。超出部分主要来自两个风险�
 ## 4. 日常使用
 
 ```bash
-cd ~/WorkBuddy/oracle-cloud/gcp-proxy
+cd ~/WorkBuddy/oracle-cloud/node
 ./node.sh status     # 看三台状态
 ./node.sh tw         # 只开台湾（自动关另两台），并输出新链接 + 二维码
 ./node.sh jp         # 切东京
@@ -112,7 +112,7 @@ cd ~/WorkBuddy/oracle-cloud/gcp-proxy
 - 密钥：面板底部「密钥库与轮换」，能看到每个区的凭据代次、一键轮换、复制轮换链接，也能把 GCP 服务账号 / DuckDNS token 加密写进 KV
 - 切换：面板点「切换到这里」是**滚动切换**——先拉起目标机，等它开机脚本跑完回报 `/api/ready`，再关旧机，两台重叠 1–2 分钟，切换期间客户端不断线。编排由 cron（每分钟）+ 面板轮询 + `/api/reconcile` 三路驱动，目标机 150 秒未就绪则超时兜底收尾
 
-源码与部署说明：`../cf-proxy-worker/`（`README.md` 里有路由表、密钥清单、轮换方法）。
+源码与部署说明：`../worker/`（`README.md` 里有路由表、密钥清单、轮换方法）。
 服务账号只绑自定义角色 `proxyPowerSwitch`（`compute.instances.get|start|stop`），没有删除/改配置权限。
 
 `node.sh` 仍然可用（本地 gcloud 直连），与面板互不冲突，只是两边同时操作会互相覆盖开关机决策——**以面板为准**。

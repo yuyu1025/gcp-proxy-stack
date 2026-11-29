@@ -16,15 +16,15 @@ jobs:
 
       - name: shell 语法
         run: |
-          for f in setup.sh gcp-proxy/*.sh cf-proxy-worker/src/*.sh; do bash -n "$f" && echo "ok  $f"; done
+          for f in setup.sh node/*.sh worker/src/*.sh; do bash -n "$f" && echo "ok  $f"; done
 
       - name: python 语法
         run: |
-          python3 -m py_compile cf-proxy-worker/watch.py
+          python3 -m py_compile worker/watch.py
           echo "python ok"
 
       - name: Worker 打包检查
-        run: npx --yes esbuild@0.25 cf-proxy-worker/src/index.js --bundle --format=esm --loader:.sh=text --outfile=/dev/null
+        run: npx --yes esbuild@0.25 worker/src/index.js --bundle --format=esm --loader:.sh=text --outfile=/dev/null
 
       - name: 明文凭据扫描
         run: |

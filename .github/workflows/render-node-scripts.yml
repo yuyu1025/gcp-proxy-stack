@@ -19,7 +19,7 @@ jobs:
         env:
           PANEL_URL: ${{ vars.PANEL_URL }}
         run: |
-          cd gcp-proxy
+          cd node
           bash render.sh
           echo "行数：$(wc -l < startup-script.sh) / $(wc -l < test-node.sh)"
 
@@ -27,6 +27,6 @@ jobs:
         with:
           name: node-scripts
           path: |
-            gcp-proxy/startup-script.sh
-            gcp-proxy/test-node.sh
+            node/startup-script.sh
+            node/test-node.sh
           retention-days: 7

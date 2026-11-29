@@ -32,8 +32,8 @@
 
 | 路径 | 内容 |
 |---|---|
-| `gcp-proxy/` | 节点侧：开机脚本模板（装 sing-box + BBR + 拉取面板下发的代理）、本地开关机脚本 |
-| `cf-proxy-worker/` | Cloudflare Worker：面板 UI、订阅生成、流量聚合、滚动切换、加密密钥库、轮换、DuckDNS |
+| `node/` | 节点侧：开机脚本模板（装 sing-box + BBR + 拉取面板下发的代理）、本地开关机脚本 |
+| `worker/` | Cloudflare Worker：面板 UI、订阅生成、流量聚合、滚动切换、加密密钥库、轮换、DuckDNS |
 | `setup.sh` | 一条命令把整套东西装进自己的账号（GCP + Cloudflare） |
 
 **仓库里没有任何凭据。** 开机脚本只有面板地址，节点凭据在节点本地生成、经加密后存在 Worker 的 KV 里，主密钥是唯一的 Worker secret。
@@ -44,13 +44,13 @@
 ./setup.sh            # 交互式：选项目 / 域名 / 机型，建实例、防火墙、服务账号、KV、部署 Worker
 ```
 
-脚本会生成一幅 `MASTER_KEY`（AES-256-GCM，只写进 Worker secret 和本地 `gcp-proxy/config.sh`），幂等，可重跑。
+脚本会生成一幅 `MASTER_KEY`（AES-256-GCM，只写进 Worker secret 和本地 `node/config.sh`），幂等，可重跑。
 
 手动部署也可以：
 
 ```bash
 # 节点侧
-cd gcp-proxy
+cd node
 cp config.example.sh config.sh      # 只填 PANEL_URL（可选 DUCK_TOKEN）
 ./render.sh                         # 生成 startup-script.sh / test-node.sh（不入库）
 
@@ -64,7 +64,7 @@ gcloud compute instances create gcp-tw-proxy \
   --metadata=report-token=<随机串>
 
 # 控制台
-cd ../cf-proxy-worker
+cd ../worker
 npx wrangler deploy
 npx wrangler secret put MASTER_KEY     # openssl rand -base64 32
 npx wrangler secret put DASH_KEY       # 面板口令
@@ -124,7 +124,7 @@ npx wrangler secret put REPORT_TOKEN   # 与实例 metadata 里的 report-token 
 
 本仓库对外公开，**仓库里没有任何可用凭据**：UUID、Reality 私钥/公钥、short_id、DuckDNS token、面板口令、订阅 token、服务账号私钥全部在仓库外。历史上曾有旧提交把渲染后的凭据带进过版本库，2026-11-29 已整套轮换作废，之后节点改为「本地生成密钥对 + 面板下发凭据」，渲染出的脚本里也不再含密钥。
 
-生成物一律不入库：`gcp-proxy/startup-script.sh`、`gcp-proxy/test-node.sh`、`gcp-proxy/config.sh`。
+生成物一律不入库：`node/startup-script.sh`、`node/test-node.sh`、`node/config.sh`。
 
 丢了怎么办：
 

@@ -3,18 +3,19 @@
 !/.gitignore
 !/.github/
 !/README.md
-!/gcp-proxy/
-!/cf-proxy-worker/
+!/setup.sh
+!/node/
+!/worker/
 
 # 本地凭据：只存在磁盘上，永不推送（模板见 config.example.sh）
-/gcp-proxy/config.sh
+/node/config.sh
 
 # 由 render.sh 从模板 + config.sh 生成的脚本，含真实凭据
-/gcp-proxy/startup-script.sh
-/gcp-proxy/test-node.sh
+/node/startup-script.sh
+/node/test-node.sh
 
 # make-link.py 生成的二维码，里面就是带凭据的链接
-/gcp-proxy/*.png
+/node/*.png
 
 # 依赖与本地缓存
 node_modules/
