@@ -509,7 +509,7 @@ document.getElementById('import').addEventListener('click', function(e){
 
 async function rotate(ids, label){
   if(!ids.length){ toast('没有运行中的节点'); return; }
-  if(!confirm('轮换 ' + label + ' 的 UUID 与 Reality 密钥？\n\n节点约 60 秒内自动生效，之后客户端需要刷新订阅才能继续连接。')) return;
+  if(!confirm('轮换 ' + label + ' 的 UUID 与 Reality 密钥？\\n\\n节点约 60 秒内自动生效，之后客户端需要刷新订阅才能继续连接。')) return;
   try {
     var r = await fetch('/api/rotate', {
       method:'POST', headers:{'content-type':'application/json'},
