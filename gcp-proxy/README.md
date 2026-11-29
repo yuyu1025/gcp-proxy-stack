@@ -1,8 +1,8 @@
 # GCP 三地代理节点（日本 / 台湾 / 新加坡）
 
-按 X 上 @0xtutututu 那套「$10 赠金 + 三地区冷备 + sing-box Reality」方案落地，2026-11-29 在 `finger.xie@gmail.com` 的 GCP 账号里实测完成。
+按 X 上 @0xtutututu 那套「$10 赠金 + 三地区冷备 + sing-box Reality」方案落地，2026-11-29 在本人 GCP 账号里实测完成。
 
-- 项目：`<gcp-project-id>`（结算账号 `01130D-1C8F9F-AB4C79`，币种 SGD）
+- 项目：`<gcp-project-id>`（结算币种 SGD）
 - 当前状态：**台湾开机对外服务，东京 / 新加坡已建好并关机冷备**
 
 ## 1. 实测验证结论（对推文的核对）
@@ -22,7 +22,7 @@
 
 | 名称 | 区域 | 机型 | 磁盘 | 状态 | 当前公网 IP |
 |---|---|---|---|---|---|
-| `gcp-tw-proxy` | asia-east1-b（台湾彰化） | f1-micro | 10GB pd-standard | **RUNNING** | 35.206.236.154 |
+| `gcp-tw-proxy` | asia-east1-b（台湾彰化） | f1-micro | 10GB pd-standard | **RUNNING** | 开机后动态分配 |
 | `gcp-jp-proxy` | asia-northeast1-b（东京） | f1-micro | 10GB pd-standard | TERMINATED | 启动后重新分配 |
 | `gcp-sg-proxy` | asia-southeast1-b（新加坡） | f1-micro | 10GB pd-standard | TERMINATED | 启动后重新分配 |
 
@@ -50,7 +50,7 @@
 
 $10 赠金覆盖后自费 ≈ $0–1/月。超出部分主要来自两个风险：出网流量超 200GiB（$0.11/GiB），或者忘记关机导致三台同时跑（多 $7/月左右的算力+IP）。
 
-已建两条预算告警（邮件发到 finger.xie@gmail.com）：
+已建两条预算告警（按结算账号发邮件）：
 - `gcp-proxy monthly (gross)`：SGD 14，50%/80%/100% 触发（按不含赠金的原始消耗）
 - `gcp-proxy monthly (net alert)`：SGD 2，50%/100% 触发（含赠金后的净支出）
 
@@ -78,7 +78,7 @@ vless://<UUID>@gcp-tw.duckdns.org:443?encryption=none&flow=xtls-rprx-vision
 
 ## 5. DuckDNS 固定域名（已配置完成）
 
-账号 `finger.xie@gmail.com`（Google 登录）。token 不写入仓库，存在 1Password 里（条目 `DuckDNS`）；配置时通过实例 metadata 下发：
+账号用 Google 登录（本人邮箱）。token 不写入仓库，存在 1Password 里（条目 `DuckDNS`）；配置时通过实例 metadata 下发：
 
 ```bash
 gcloud compute instances add-metadata gcp-tw-proxy --zone=asia-east1-b \
@@ -89,13 +89,13 @@ gcloud compute instances add-metadata gcp-tw-proxy --zone=asia-east1-b \
 
 | 子域 | 对应节点 | 解析状态 |
 |---|---|---|
-| `gcp-tw.duckdns.org` | 台湾 | 指向 35.206.236.154 |
+| `gcp-tw.duckdns.org` | 台湾 | 开机时写入当前公网 IP |
 | `gcp-jp.duckdns.org` | 东京 | 开机时自动写入；关机后保留上次 IP（面板订阅会跳过关机节点） |
 | `gcp-sg.duckdns.org` | 新加坡 | 同上 |
 
 实现方式：三台实例的 metadata 里写了 `ddns-domain` / `ddns-token`，`startup-script` 在每次开机时创建 `ddns.service`，读取实例元数据里的公网 IP 后调 DuckDNS 接口更新 A 记录（日志 `/var/log/ddns-update.log`）。
 
-已验证：手动把 `my-gcp-tw` 的记录改成 `1.1.1.1`，在节点上 `systemctl start ddns.service`，4 秒后解析被改回 `35.206.236.154`；客户端用域名连接实测出口仍在台北。
+已验证：手动把 `my-gcp-tw` 的记录改成 `1.1.1.1`，在节点上 `systemctl start ddns.service`，4 秒后解析被改回当前公网 IP；客户端用域名连接实测出口仍在台北。
 
 换域名 / 换 token：改实例 metadata 后重启，或直接 `gcloud compute instances add-metadata ... --metadata=ddns-domain=xx,ddns-token=yy`。
 
@@ -113,8 +113,7 @@ gcloud compute instances add-metadata gcp-tw-proxy --zone=asia-east1-b \
 | `DUCK_TOKEN` | 同上；运行时只在实例 metadata `ddns-token` |
 | Worker 用的节点凭据 | Cloudflare Worker secret：`VLESS_UUID` / `VLESS_PBK` / `VLESS_SID`（`VLESS_SNI` 是 vars） |
 
-`config.sh` 丢了不用重配节点：`gh secret list` 能看到备份，用
-`gh secret set` 反向取值或者到 GitHub 页面看；也可以跑仓库里的 `render-node-scripts` workflow 从 Secrets 重新渲染脚本并下载。
+`config.sh` 丢了不用重配节点：跑仓库里的 `render-node-scripts` workflow，用 Secrets 重新渲染脚本并下载即可（Secret 值本身读不回来）；节点上 `/etc/sing-box/config.json` 里也有完整私钥。
 
 第一次部署：`cp config.example.sh config.sh` 填值 → `./render.sh`。
 - sing-box 版本：1.14.6（GitHub release 的 .deb）

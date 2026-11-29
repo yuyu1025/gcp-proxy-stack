@@ -97,7 +97,7 @@ npx wrangler secret put VLESS_SID
 
 ## 安全说明
 
-仓库里**没有任何可用凭据**：UUID、Reality 私钥/公钥、ShortId、DuckDNS token、面板口令、订阅 token、服务账号私钥全部在仓库外。
+本仓库对外公开。仓库里**没有任何可用凭据**：UUID、Reality 私钥/公钥、ShortId、DuckDNS token、面板口令、订阅 token、服务账号私钥全部在仓库外。历史上曾有旧提交把渲染后的凭据带进过版本库，2026-11-29 已整套轮换作废（UUID + Reality 密钥对 + ShortId 全换，旧值连不上任何节点），之后的提交只含模板与占位符。
 
 | 值 | 存放位置 |
 |---|---|
@@ -109,9 +109,17 @@ npx wrangler secret put VLESS_SID
 
 生成物一律不入库，因为它们含真值：`gcp-proxy/startup-script.sh`、`gcp-proxy/test-node.sh`、`gcp-proxy/*.png`（二维码里就是完整链接）。
 
-换机器怎么恢复：`gh workflow run render-node-scripts` 从 Secrets 重新渲染，或者 `gh secret set` 反向取值后本地 `./render.sh`。`config.sh` 丢了不影响线上，节点上的 `/etc/sing-box/config.json` 里也有私钥。
+换机器怎么恢复：`gh workflow run render-node-scripts`，用仓库 Secrets 重新渲染出 `startup-script.sh` 下载使用（Secret 值本身读不回来）。`config.sh` 丢了不影响线上，节点上的 `/etc/sing-box/config.json` 里也有完整私钥。
 
-轮换流程：改 `config.sh`（或 Secrets）→ `./render.sh` → 三台 `add-metadata` → 重启 → Worker 三个 `VLESS_*` secret 一起换。
+轮换流程（本仓库 2026-11-29 已按此跑过一遍）：
+
+1. `sing-box generate reality-keypair` 生成新密钥对，`uuidgen` 生成新 UUID，随便取 8 位十六进制当 ShortId；写进 `config.sh`
+2. `./render.sh` → 三台 `gcloud compute instances add-metadata --metadata-from-file=startup-script=...` → `instances reset` 让节点重新读配置
+3. `gh secret set NODE_UUID / NODE_REALITY_PRIVATE_KEY / NODE_REALITY_PUBLIC_KEY / NODE_REALITY_SHORT_ID`
+4. Worker 侧 `wrangler secret put VLESS_UUID / VLESS_PBK / VLESS_SID`
+5. 验证：`test-node.sh` 在节点本机跑一遍端到端（能拿到出口 IP 即成功），再拉一次 `/sub/<SUB_TOKEN>` 确认 6 条链接里的 UUID/pbk/sid 都是新值
+
+**别自己拍 X25519 密钥对。** 用 OpenSSL / `cryptography` 从私钥推公钥，数学上对得上、但实测 REALITY 握手报 `reality verification failed`；用 `sing-box generate reality-keypair` 生成的一次通过。
 
 ## CI
 
