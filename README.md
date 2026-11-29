@@ -84,7 +84,7 @@ Agent 会按 6 个阶段推进，并用 `skill/scripts/state.sh` 在本机记录
 
 部署后注意两点：
 - 脚本默认机型为 **`f1-micro`**（贴合 `$10/月` 赠金；按需可改为 `e2-micro`），且会自动先部署 Worker、捕获 `workers.dev` 地址（无自定义域时）并写入 `DUCK_TOKEN` 种子。
-- 首次部署只保留首台节点运行，建议在面板依次切起另外两台冷备机各一次，待其回报公钥后，订阅即可输出全部 6 条入口；最后切回主用地区即可（无自定义域时若需重跑 `./setup.sh`，先清空 `deploy.env` 中的 `PANEL_HOST`，详见 [skill/references/deploy-and-verify.md](skill/references/deploy-and-verify.md)）。
+- 首次部署只保留首台节点运行，建议在面板依次切起另外两台冷备机各一次，待其回报公钥后，订阅即可输出全部 6 条入口；最后切回主用地区即可（详见 [skill/references/deploy-and-verify.md](skill/references/deploy-and-verify.md)）。
 
 ### 方式三：手动部署
 

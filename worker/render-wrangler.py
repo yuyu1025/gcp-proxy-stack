@@ -79,8 +79,10 @@ def main():
     ]
     if nodes:
         lines += ["NODES_JSON = '''", json.dumps(nodes, ensure_ascii=False), "'''"]
-    if panel_host:
-        lines += ["", "[[routes]]", f'pattern = "{panel_host}"', "custom_domain = true"]
+    # *.workers.dev 不能作为 custom_domain 路由，仅真正自定义域名才生成 [[routes]]
+    panel_host_clean = panel_host.rstrip("/")
+    if panel_host_clean and not panel_host_clean.lower().endswith(".workers.dev"):
+        lines += ["", "[[routes]]", f'pattern = "{panel_host_clean}"', "custom_domain = true"]
 
     out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "wrangler.toml")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
