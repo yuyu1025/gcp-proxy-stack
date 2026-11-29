@@ -1,11 +1,14 @@
 import { describe, instanceAction, hasCredentials } from "./gcp.js";
-import { renderPage, renderLogin } from "./ui.js";
+import { hasAccessConfig, verifyAccessRequest } from "./access.js";
+import { renderPage, renderLogin, renderAccessDenied } from "./ui.js";
 import { agentSh } from "./agent.js";
 import {
   loadStore,
   saveStore,
   credsOf,
   desiredOf,
+  ensureSubToken,
+  subTokenOf,
   newUuid,
   newSid,
   hasMasterKey,
@@ -111,16 +114,57 @@ function getCookie(request, name) {
   return "";
 }
 
-function authorized(request, env) {
-  const url = new URL(request.url);
+const LEGACY_ADMIN_API = new Set([
+  "/api/state",
+  "/api/power",
+  "/api/rotate",
+  "/api/dns",
+  "/api/secret",
+  "/api/reconcile",
+  "/api/sub-token",
+]);
+
+function authorizedByKey(request, env, url) {
   const key = url.searchParams.get("k") || getCookie(request, "pk");
-  return safeEqual(key, env.DASH_KEY);
+  return Boolean(env.DASH_KEY) && safeEqual(key, env.DASH_KEY);
 }
 
-// 状态变更类 GET 快捷端点仅允许显式 ?k= 鉴权，避免 SameSite=Lax Cookie 引发跨站 CSRF
-function authorizedMutation(request, env, url) {
-  if (request.method === "POST") return authorized(request, env);
-  return safeEqual(url.searchParams.get("k") || "", env.DASH_KEY);
+// 面板与管理接口统一鉴权：
+// - 配置了 ACCESS_TEAM_DOMAIN + ACCESS_AUD 时，严格校验 Cloudflare Access JWT（禁止 DASH_KEY 绕过）
+// - 未配置 Zero Trust 时，向后兼容 DASH_KEY 口令模式
+// - 两者都未配置时，fail-closed 拒绝访问
+async function authorizeAdmin(request, env, url) {
+  if (hasAccessConfig(env)) {
+    const res = await verifyAccessRequest(request, env);
+    if (!res.ok) return { ok: false, mode: "access", status: res.status || 401, error: res.error };
+    return { ok: true, mode: "access", identity: res.identity, email: res.email };
+  }
+  if (env.DASH_KEY) {
+    if (authorizedByKey(request, env, url)) {
+      return { ok: true, mode: "key", identity: "DASH_KEY", email: "" };
+    }
+    const supplied = url.searchParams.get("k") !== null;
+    return { ok: false, mode: "key", status: supplied ? 403 : 401, supplied, error: "口令不正确或未登录" };
+  }
+  return {
+    ok: false,
+    mode: "unconfigured",
+    status: 503,
+    error: "控制面未配置认证：请配置 Cloudflare Zero Trust（ACCESS_TEAM_DOMAIN + ACCESS_AUD）或 DASH_KEY",
+  };
+}
+
+function sameOriginOk(request, url) {
+  const origin = (request.headers.get("origin") || "").trim();
+  return !origin || origin === url.origin;
+}
+
+// 状态变更类 GET 快捷端点仅允许在旧口令模式下显式 ?k= 鉴权，避免跨站 CSRF
+function authorizedMutation(request, env, url, auth) {
+  if (request.method === "POST") {
+    return auth.mode === "access" ? sameOriginOk(request, url) : true;
+  }
+  return auth.mode === "key" && safeEqual(url.searchParams.get("k") || "", env.DASH_KEY);
 }
 
 function bearer(request) {
@@ -325,10 +369,18 @@ async function buildState(env, { force = false } = {}) {
       broken: store.broken || "",
       gcpFromStore: Boolean(store.gcp && store.gcp.key),
       duck: Boolean(store.duck && store.duck.token),
+      sub: {
+        issued: Boolean(store.sub && store.sub.token),
+        persisted: Boolean(store.sub && store.sub.token && !store.sub.fromEnv),
+        issuedAt: Number((store.sub && store.sub.issuedAt) || 0),
+      },
       nodes: nodes.reduce((acc, n) => {
         acc[n.id] = { gen: n.gen, pendingGen: n.pendingGen, keyAckedAt: n.keyAckedAt, hasKey: Boolean(n.link) };
         return acc;
       }, {}),
+    },
+    auth: {
+      mode: hasAccessConfig(env) ? "access" : env.DASH_KEY ? "key" : "none",
     },
     controlEnabled: hasCredentials(saOf(env, store)),
     now: Date.now(),
@@ -450,12 +502,14 @@ async function dnsSync(env, store, { force = false } = {}) {
 // ---------- 路由 ----------
 
 async function handleSub(request, env, token) {
-  if (!safeEqual(token, env.SUB_TOKEN)) return new Response("not found", { status: 404 });
+  const nodes = nodesOf(env);
+  const store = await loadStore(env, nodes);
+  const expected = subTokenOf(store);
+  if (!expected || !safeEqual(token, expected)) return new Response("not found", { status: 404 });
 
   const month = monthKey();
-  const nodes = nodesOf(env);
   const quota = quotaBytes(env);
-  const [traffic, store] = await Promise.all([readTraffic(env, month, nodes), loadStore(env, nodes)]);
+  const traffic = await readTraffic(env, month, nodes);
   const total = Object.values(traffic).reduce((s, v) => s + Number((v && v.b) || 0), 0);
 
   const entries = subEntries(quota, traffic, nodes, store);
@@ -720,6 +774,45 @@ async function handlePower(request, env) {
   return json(await buildState(env, { force: true }));
 }
 
+async function handleSubToken(request, env, url) {
+  const nodes = nodesOf(env);
+  const store = await loadStore(env, nodes);
+
+  if (request.method === "GET") {
+    const sub = store.sub || null;
+    return json({
+      ok: true,
+      issued: Boolean(sub && sub.token),
+      persisted: Boolean(sub && sub.token && !sub.fromEnv),
+      issuedAt: Number((sub && sub.issuedAt) || 0),
+    });
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {}
+  const rotate = Boolean(body && body.rotate);
+
+  if (!hasMasterKey(env)) {
+    return json({ ok: false, error: "缺少合法的 MASTER_KEY（先给 Worker 设置 32 字节 MASTER_KEY）" }, 503);
+  }
+
+  const res = await ensureSubToken(env, store, { rotate });
+  const subUrl = `${url.origin}/sub/${res.token}`;
+  return json({
+    ok: true,
+    issued: true,
+    created: res.created,
+    migrated: res.migrated,
+    rotated: rotate,
+    token: res.token,
+    issuedAt: res.issuedAt,
+    url: subUrl,
+    clashUrl: `${subUrl}?target=clash`,
+  });
+}
+
 async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -741,57 +834,108 @@ async function handleRequest(request, env, ctx) {
   if (path === "/api/node/config") return handleNodeConfig(request, env);
   if (path === "/api/node/ack" && request.method === "POST") return handleNodeAck(request, env);
 
-  if (!authorized(request, env)) {
-    const supplied = url.searchParams.get("k");
-    return new Response(renderLogin(supplied !== null), {
-      status: supplied !== null ? 403 : 401,
-      headers: { "content-type": "text/html; charset=utf-8" },
+  // 根路径与 /admin 重定向到 /admin/，使 Cloudflare Access 仅需保护单一路径前缀 <host>/admin/*
+  if (path === "/" || path === "/admin") {
+    const target = new URL("/admin/", url.origin);
+    if (!hasAccessConfig(env) && url.search) target.search = url.search;
+    return Response.redirect(target.toString(), 302);
+  }
+
+  const isAdminPath = path.startsWith("/admin/");
+  if (!isAdminPath && !LEGACY_ADMIN_API.has(path)) {
+    return new Response("not found", { status: 404 });
+  }
+  const adminPath = isAdminPath ? path.slice(6) : path;
+
+  const auth = await authorizeAdmin(request, env, url);
+  if (!auth.ok) {
+    if (adminPath.startsWith("/api/")) {
+      return json({ ok: false, error: auth.error || "unauthorized" }, auth.status);
+    }
+    if (auth.mode === "key") {
+      return new Response(renderLogin(auth.supplied), {
+        status: auth.status,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+    return new Response(renderAccessDenied(auth.error), {
+      status: auth.status,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
     });
   }
 
   const headers = new Headers({ "cache-control": "no-store" });
-  const cookieHeader = url.searchParams.get("k")
-    ? `pk=${env.DASH_KEY}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`
-    : "";
+  const cookieHeader =
+    auth.mode === "key" && url.searchParams.get("k")
+      ? `pk=${env.DASH_KEY}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`
+      : "";
   if (cookieHeader) headers.append("set-cookie", cookieHeader);
 
-  if (path === "/api/state") {
+  if (adminPath === "/api/state" && request.method === "GET") {
     const state = await buildState(env, { force: url.searchParams.get("force") === "1" });
     if (state.switching && ctx) ctx.waitUntil(reconcile(env).catch(() => null));
     return json(state, 200, cookieHeader ? { "set-cookie": cookieHeader } : {});
   }
 
-  if (path === "/api/power" && request.method === "POST") return handlePower(request, env);
+  if (adminPath === "/api/sub-token" && (request.method === "GET" || request.method === "POST")) {
+    if (request.method === "POST" && !authorizedMutation(request, env, url, auth)) {
+      return json({ ok: false, error: "跨站 POST 请求已拒绝" }, 403);
+    }
+    return handleSubToken(request, env, url);
+  }
 
-  if (path === "/api/rotate" && (request.method === "POST" || request.method === "GET")) {
-    if (!authorizedMutation(request, env, url)) {
-      return json({ ok: false, error: "GET 轮换必须在 URL 中显式提供 ?k=<DASH_KEY>，或改用 POST" }, 403);
+  if (adminPath === "/api/power" && request.method === "POST") {
+    if (!authorizedMutation(request, env, url, auth)) {
+      return json({ ok: false, error: "跨站 POST 请求已拒绝" }, 403);
+    }
+    return handlePower(request, env);
+  }
+
+  if (adminPath === "/api/rotate" && (request.method === "POST" || request.method === "GET")) {
+    if (!authorizedMutation(request, env, url, auth)) {
+      const msg =
+        auth.mode === "access"
+          ? "Zero Trust 模式下仅允许同源 POST 调用 /admin/api/rotate"
+          : "GET 轮换必须在 URL 中显式提供 ?k=<DASH_KEY>，或改用 POST";
+      return json({ ok: false, error: msg }, 403);
     }
     return handleRotate(request, env, url);
   }
 
-  if (path === "/api/dns" && (request.method === "POST" || request.method === "GET")) {
-    if (!authorizedMutation(request, env, url)) {
-      return json({ ok: false, error: "GET 强刷 DNS 必须在 URL 中显式提供 ?k=<DASH_KEY>，或改用 POST" }, 403);
+  if (adminPath === "/api/dns" && (request.method === "POST" || request.method === "GET")) {
+    if (!authorizedMutation(request, env, url, auth)) {
+      const msg =
+        auth.mode === "access"
+          ? "Zero Trust 模式下仅允许同源 POST 调用 /admin/api/dns"
+          : "GET 强刷 DNS 必须在 URL 中显式提供 ?k=<DASH_KEY>，或改用 POST";
+      return json({ ok: false, error: msg }, 403);
     }
     const store = await loadStore(env, nodesOf(env));
     const synced = await dnsSync(env, store, { force: true });
     return json({ ok: true, synced, hasToken: Boolean(store.duck && store.duck.token) });
   }
 
-  if (path === "/api/secret" && request.method === "POST") return handleSecret(request, env);
+  if (adminPath === "/api/secret" && request.method === "POST") {
+    if (!authorizedMutation(request, env, url, auth)) {
+      return json({ ok: false, error: "跨站 POST 请求已拒绝" }, 403);
+    }
+    return handleSecret(request, env);
+  }
 
-  if (path === "/api/reconcile" && request.method === "POST") {
+  if (adminPath === "/api/reconcile" && request.method === "POST") {
+    if (!authorizedMutation(request, env, url, auth)) {
+      return json({ ok: false, error: "跨站 POST 请求已拒绝" }, 403);
+    }
     const done = await reconcile(env, { force: true });
     return json({ ok: true, done: Boolean(done), state: await buildState(env, { force: true }) });
   }
 
-  if (path === "/") {
+  if (adminPath === "/" && request.method === "GET") {
     const state = await buildState(env);
-    const subUrl = `${url.origin}/sub/${env.SUB_TOKEN}`;
-    const rotateUrl = `${url.origin}/api/rotate?k=${encodeURIComponent(env.DASH_KEY)}`;
+    const rotateUrl =
+      auth.mode === "key" ? `${url.origin}/admin/api/rotate?k=${encodeURIComponent(env.DASH_KEY)}` : "";
     headers.set("content-type", "text/html; charset=utf-8");
-    return new Response(renderPage(state, subUrl, rotateUrl), { headers });
+    return new Response(renderPage(state, { auth, rotateUrl }), { headers });
   }
 
   return new Response("not found", { status: 404 });

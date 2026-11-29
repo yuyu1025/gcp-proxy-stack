@@ -1,12 +1,13 @@
 #!/bin/bash
-# 一条命令把这套东西装到自己的账号里：Cloudflare Worker 控制台 + GCP 三台节点。
+# 一条命令把这套东西装到自己的账号里：Cloudflare Worker 控制台（Zero Trust Access）+ GCP 三台节点。
 #
 #   ./setup.sh                 # 交互式，输入会记到 deploy.env，重跑会复用
 #   ./setup.sh --dry-run       # 只打印要执行的命令，不建任何资源、不写任何文件
 #   ./setup.sh --force         # 重新生成主密钥与服务账号私钥（会备份旧的 config.sh）
 #
-# 前置：装好 gcloud / node(npx) / curl / python3，并分别跑过 `gcloud auth login`、`npx wrangler login`。
-# 幂等：已存在的防火墙规则、服务账号、角色、SA 私钥、实例、KV 都会复用跳过，可以反复执行。
+# 前置：装好 gcloud / node(npx) / curl / python3，并分别跑过 `gcloud auth login`、`npx wrangler login`；
+#       启用 Cloudflare Zero Trust 需安装 Cloudflare CLI（`cf`）并跑过 `cf auth login`。
+# 幂等：已存在的防火墙规则、服务账号、角色、SA 私钥、实例、KV、Zero Trust 策略与应用都会复用跳过，可以反复执行。
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$PWD
@@ -20,7 +21,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：$arg" >&2; exit 1 ;;
   esac
 done
@@ -34,16 +35,47 @@ run() {
 }
 write_kv() { printf '%s=%q\n' "$1" "$2"; }
 
+# 从 Cloudflare CLI (`cf`) 输出中剥离进度动画/提示行，提取完整 JSON
+cf_json() {
+  local raw
+  raw=$(CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID" cf "$@" -q 2>&1) || {
+    printf '%s\n' "$raw" >&2
+    return 1
+  }
+  printf '%s' "$raw" | python3 -c '
+import json, sys
+s = sys.stdin.read()
+dec = json.JSONDecoder()
+for i, ch in enumerate(s):
+    if ch in "{[":
+        try:
+            obj, _ = dec.raw_decode(s[i:])
+            print(json.dumps(obj, ensure_ascii=False))
+            sys.exit(0)
+        except json.JSONDecodeError:
+            pass
+sys.stderr.write("无法从 cf 输出解析 JSON:\n" + s[:400] + "\n")
+sys.exit(1)
+'
+}
+
 # ---------- 前置检查 ----------
 say "检查环境"
 for c in gcloud node curl python3; do command -v "$c" >/dev/null || die "缺少 $c"; done
 gcloud auth list --filter=status:ACTIVE --format="value(account)" | grep -q . || die "先跑 gcloud auth login"
 info "gcloud: $(gcloud auth list --filter=status:ACTIVE --format="value(account)" | head -1)"
 WRANGLER="npx --yes wrangler@4"
+HAS_CF_CLI=0
+command -v cf >/dev/null 2>&1 && HAS_CF_CLI=1
 if [ "$DRY_RUN" = 1 ]; then
-  info "wrangler: (dry-run 不检查登录)"
+  info "wrangler / cf: (dry-run 不检查登录)"
 else
   $WRANGLER whoami >/dev/null 2>&1 || die "先跑 npx wrangler login"
+  if [ "$HAS_CF_CLI" = 1 ]; then
+    info "cf CLI: $(cf --version 2>/dev/null | head -1 || echo installed)"
+  else
+    warn "未检测到 Cloudflare CLI (cf)，将跳过 Zero Trust 自动配置（可 npm i -g @cloudflare/cli 后重跑）"
+  fi
 fi
 
 # ---------- 参数 ----------
@@ -59,11 +91,28 @@ ask() { # ask 变量名 "提示" 默认值  —— deploy.env 里已有值就直
   printf -v "$var" '%s' "$cur"
 }
 
+CF_DEFAULT_EMAIL=""
+if [ "$DRY_RUN" != 1 ] && [ "$HAS_CF_CLI" = 1 ] && [ -z "${ACCESS_EMAIL:-}" ]; then
+  CF_DEFAULT_EMAIL=$(cf auth whoami -q 2>/dev/null | python3 -c '
+import json, sys
+s = sys.stdin.read()
+dec = json.JSONDecoder()
+for i, ch in enumerate(s):
+    if ch == "{":
+        try:
+            print(dec.raw_decode(s[i:])[0].get("email", ""))
+            break
+        except Exception:
+            pass
+' 2>/dev/null || true)
+fi
+
 say "部署参数（回车用中括号里的默认值）"
 ask GCP_PROJECT "GCP 项目 ID" "$(gcloud config get-value project 2>/dev/null | grep -v '^(unset)' || true)"
 [ -n "${GCP_PROJECT:-}" ] || die "GCP_PROJECT 不能为空"
 ask CF_ACCOUNT_ID "Cloudflare 账号 ID（留空自动读）" ""
 ask PANEL_HOST "面板域名（CF 托管，如 gcp.example.com；留空自动用 workers.dev）" ""
+ask ACCESS_EMAIL "Zero Trust 允许登录的邮箱（留空则回退 DASH_KEY 口令模式）" "$CF_DEFAULT_EMAIL"
 ask DDNS_PREFIX "DuckDNS 前缀（如 my-gcp → my-gcp-tw.duckdns.org）" "my-gcp"
 ask DUCK_TOKEN "DuckDNS token（留空则稍后在面板里填）" ""
 ask MACHINE_TYPE "机型（f1-micro 省钱 / e2-micro 性能更好）" "f1-micro"
@@ -94,6 +143,12 @@ save_env() {
     write_kv GCP_PROJECT "$GCP_PROJECT"
     write_kv CF_ACCOUNT_ID "${CF_ACCOUNT_ID:-}"
     write_kv PANEL_HOST "${PANEL_HOST:-}"
+    write_kv ACCESS_EMAIL "${ACCESS_EMAIL:-}"
+    write_kv ACCESS_TEAM_DOMAIN "${ACCESS_TEAM_DOMAIN:-}"
+    write_kv ACCESS_AUD "${ACCESS_AUD:-}"
+    write_kv ACCESS_APP_ID "${ACCESS_APP_ID:-}"
+    write_kv CF_ACCESS_CLIENT_ID "${CF_ACCESS_CLIENT_ID:-}"
+    write_kv CF_ACCESS_CLIENT_SECRET "${CF_ACCESS_CLIENT_SECRET:-}"
     write_kv DDNS_PREFIX "$DDNS_PREFIX"
     write_kv DUCK_TOKEN "${DUCK_TOKEN:-}"
     write_kv MACHINE_TYPE "$MACHINE_TYPE"
@@ -119,7 +174,7 @@ print("ZONE=" + shlex.quote(n["zone"]))
 }
 
 # ---------- 凭据 ----------
-say "主密钥与鉴权口令"
+say "主密钥与节点上报鉴权"
 rand_hex() { openssl rand -hex "$1" 2>/dev/null || python3 -c "import secrets;print(secrets.token_hex($1))"; }
 
 PANEL_URL=""
@@ -130,16 +185,13 @@ if [ -f "$CONFIG_SH" ] && [ "$FORCE" != 1 ]; then
   # shellcheck disable=SC1090
   . "$CONFIG_SH"
   [ -n "${PANEL_HOST:-}" ] && PANEL_URL="https://$PANEL_HOST"
-  DASH_KEY=${DASH_KEY:-$(rand_hex 16)}
 else
   [ -f "$CONFIG_SH" ] && cp "$CONFIG_SH" "$CONFIG_SH.bak.$(date +%s)" && warn "已备份旧 config.sh"
   MASTER_KEY=$(openssl rand -base64 32 2>/dev/null || python3 -c 'import os,base64;print(base64.b64encode(os.urandom(32)).decode())')
-  DASH_KEY=$(rand_hex 16)
   info "主密钥已生成（AES-256-GCM，只写进 Worker secret）"
 fi
 [ -n "${MASTER_KEY:-}" ] || die "缺少 MASTER_KEY：删掉 node/config.sh 重跑，或手动 openssl rand -base64 32"
 
-SUB_TOKEN=${SUB_TOKEN:-$(rand_hex 16)}
 REPORT_TOKEN=${REPORT_TOKEN:-$(rand_hex 16)}
 
 # ---------- GCP 基础资源（API、防火墙、服务账号） ----------
@@ -173,7 +225,7 @@ fi
 run gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --member="serviceAccount:$SA_EMAIL" --role="projects/$GCP_PROJECT/roles/proxyPowerSwitch" --condition=None --quiet
 
-# ---------- Cloudflare（先部署 Worker，确保建 VM 时已拿到真实 PANEL_URL） ----------
+# ---------- Cloudflare（先部署 Worker，确保拿到真实 PANEL_HOST 后配置 Zero Trust） ----------
 say "Cloudflare：Worker"
 cd "$ROOT/worker"
 if [ -z "${CF_ACCOUNT_ID:-}" ] && [ "$DRY_RUN" != 1 ]; then
@@ -193,13 +245,19 @@ if [ -z "${KV_ID:-}" ] && [ "$DRY_RUN" != 1 ]; then
 fi
 info "KV STATE = ${KV_ID:-<dry-run>}"
 
+render_wrangler() {
+  CF_ACCOUNT_ID="$CF_ACCOUNT_ID" KV_ID="$KV_ID" GCP_PROJECT="$GCP_PROJECT" \
+  QUOTA_GIB="$QUOTA_GIB" VLESS_SNI="$SNI" PANEL_HOST="${PANEL_HOST:-}" \
+  ACCESS_TEAM_DOMAIN="${ACCESS_TEAM_DOMAIN:-}" ACCESS_AUD="${ACCESS_AUD:-}" \
+  NODES_JSON="$NODES_JSON" \
+  python3 "$ROOT/worker/render-wrangler.py" "$WRANGLER_TOML" || die "生成 wrangler.toml 失败"
+  chmod 600 "$WRANGLER_TOML" 2>/dev/null || true
+}
+
 if [ "$DRY_RUN" = 1 ]; then
   info "(dry-run) 生成 wrangler.toml 并 deploy"
 else
-  CF_ACCOUNT_ID="$CF_ACCOUNT_ID" KV_ID="$KV_ID" GCP_PROJECT="$GCP_PROJECT" \
-  QUOTA_GIB="$QUOTA_GIB" VLESS_SNI="$SNI" PANEL_HOST="${PANEL_HOST:-}" NODES_JSON="$NODES_JSON" \
-  python3 "$ROOT/worker/render-wrangler.py" "$WRANGLER_TOML" || die "生成 wrangler.toml 失败"
-  chmod 600 "$WRANGLER_TOML" 2>/dev/null || true
+  render_wrangler
   info "wrangler.toml 已生成（不入库）"
 
   DEPLOY_OUT=$($WRANGLER deploy 2>&1) || { echo "$DEPLOY_OUT" >&2; die "wrangler deploy 失败"; }
@@ -215,6 +273,131 @@ else
   fi
 fi
 
+# ---------- Cloudflare Zero Trust (Access)：使用 cf CLI 配置 <PANEL_HOST>/admin/* ----------
+say "Cloudflare Zero Trust（Access）"
+if [ -n "${ACCESS_EMAIL:-}" ] && [ "$HAS_CF_CLI" = 1 ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    info "(dry-run) cf zero-trust organizations list → 获取 ACCESS_TEAM_DOMAIN"
+    info "(dry-run) cf zero-trust access policies create (allow $ACCESS_EMAIL + non_identity CLI service token)"
+    info "(dry-run) cf zero-trust access applications create (${PANEL_HOST:-<panel>}/admin/*)"
+    info "(dry-run) 回填 ACCESS_TEAM_DOMAIN + ACCESS_AUD 到 wrangler.toml 并重新 deploy"
+  else
+    [ -n "${PANEL_HOST:-}" ] || die "配置 Zero Trust 需要确定 PANEL_HOST"
+    ORG_JSON=$(cf_json zero-trust organizations list) || die "无法读取 Zero Trust 组织，请先运行 cf auth login 或在 Cloudflare One 初始化组织"
+    ACCESS_TEAM_DOMAIN=$(printf '%s' "$ORG_JSON" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("auth_domain",""))')
+    [ -n "$ACCESS_TEAM_DOMAIN" ] || die "Zero Trust 组织未配置 auth_domain，请先在 Cloudflare One Dashboard 创建团队域名"
+    info "Zero Trust Team Domain: $ACCESS_TEAM_DOMAIN"
+
+    # 1. Reusable Allow policy for user email
+    POL_LIST=$(cf_json zero-trust access policies list)
+    ALLOW_POL_ID=$(printf '%s' "$POL_LIST" | EMAIL="$ACCESS_EMAIL" python3 -c '
+import json, os, sys
+email = os.environ["EMAIL"].lower()
+for p in json.load(sys.stdin):
+    if p.get("reusable") and p.get("decision") == "allow":
+        inc = p.get("include") or []
+        if len(inc) == 1 and (inc[0].get("email") or {}).get("email", "").lower() == email and not p.get("require") and not p.get("exclude"):
+            print(p["id"]); break
+')
+    if [ -z "$ALLOW_POL_ID" ]; then
+      INC_EMAIL=$(EMAIL="$ACCESS_EMAIL" python3 -c 'import json,os;print(json.dumps([{"email":{"email":os.environ["EMAIL"]}}]))')
+      CREATED_POL=$(cf_json zero-trust access policies create \
+        --name "gcp-proxy-panel: allow $ACCESS_EMAIL" \
+        --decision allow \
+        --include "$INC_EMAIL")
+      ALLOW_POL_ID=$(printf '%s' "$CREATED_POL" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+      info "已创建可复用 Allow 策略：$ALLOW_POL_ID"
+    else
+      info "复用已有 Allow 策略：$ALLOW_POL_ID"
+    fi
+
+    # 2. Dedicated CLI Service Token + Reusable non_identity policy
+    SVC_NAME="gcp-proxy-panel-cli"
+    SVC_LIST=$(cf_json zero-trust access service-tokens list)
+    SVC_ID=$(printf '%s' "$SVC_LIST" | NAME="$SVC_NAME" python3 -c '
+import json, os, sys
+for t in json.load(sys.stdin):
+    if t.get("name") == os.environ["NAME"]:
+        print(t["id"]); break
+')
+    if [ -z "$SVC_ID" ]; then
+      SVC_CREATED=$(cf_json zero-trust access service-tokens create --name "$SVC_NAME" --duration 8760h)
+      SVC_ID=$(printf '%s' "$SVC_CREATED" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+      CF_ACCESS_CLIENT_ID=$(printf '%s' "$SVC_CREATED" | python3 -c 'import json,sys;print(json.load(sys.stdin)["client_id"])')
+      CF_ACCESS_CLIENT_SECRET=$(printf '%s' "$SVC_CREATED" | python3 -c 'import json,sys;print(json.load(sys.stdin)["client_secret"])')
+      info "已创建 CLI Service Token：$SVC_NAME（凭据已写入 600 权限本地配置）"
+    else
+      info "复用已有 Service Token：$SVC_NAME ($SVC_ID)"
+    fi
+
+    SVC_POL_ID=$(printf '%s' "$POL_LIST" | SID="$SVC_ID" python3 -c '
+import json, os, sys
+sid = os.environ["SID"]
+for p in json.load(sys.stdin):
+    if p.get("reusable") and p.get("decision") == "non_identity":
+        for rule in (p.get("include") or []):
+            if (rule.get("service_token") or {}).get("token_id") == sid:
+                print(p["id"]); sys.exit(0)
+')
+    if [ -z "$SVC_POL_ID" ]; then
+      INC_SVC=$(SID="$SVC_ID" python3 -c 'import json,os;print(json.dumps([{"service_token":{"token_id":os.environ["SID"]}}]))')
+      CREATED_SVC_POL=$(cf_json zero-trust access policies create \
+        --name "gcp-proxy-panel: CLI service token" \
+        --decision non_identity \
+        --include "$INC_SVC")
+      SVC_POL_ID=$(printf '%s' "$CREATED_SVC_POL" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+      info "已创建可复用 Service Token 策略：$SVC_POL_ID"
+    else
+      info "复用已有 Service Token 策略：$SVC_POL_ID"
+    fi
+
+    # 3. Self-hosted Access application protecting ONLY <PANEL_HOST>/admin/*
+    APP_DOMAIN="${PANEL_HOST}/admin/*"
+    APP_BODY=$(APP_DOMAIN="$APP_DOMAIN" ALLOW_POL_ID="$ALLOW_POL_ID" SVC_POL_ID="$SVC_POL_ID" python3 -c '
+import json, os
+d = os.environ["APP_DOMAIN"]
+print(json.dumps({
+    "name": "GCP Proxy Panel",
+    "type": "self_hosted",
+    "domain": d,
+    "destinations": [{"type": "public", "uri": d}],
+    "session_duration": "24h",
+    "http_only_cookie_attribute": True,
+    "app_launcher_visible": True,
+    "policies": [
+        {"id": os.environ["ALLOW_POL_ID"], "precedence": 1},
+        {"id": os.environ["SVC_POL_ID"], "precedence": 2},
+    ],
+}))
+')
+    APPS_JSON=$(cf_json zero-trust access applications list --domain "$APP_DOMAIN" --exact)
+    EXISTING_APP=$(printf '%s' "$APPS_JSON" | DOM="$APP_DOMAIN" python3 -c '
+import json, os, sys
+for a in json.load(sys.stdin):
+    if a.get("domain") == os.environ["DOM"]:
+        print(a["id"]); break
+')
+    if [ -n "$EXISTING_APP" ]; then
+      APP_RES=$(cf_json zero-trust access applications update "$EXISTING_APP" --body "$APP_BODY")
+      info "已更新 Access 应用：$APP_DOMAIN ($EXISTING_APP)"
+    else
+      APP_RES=$(cf_json zero-trust access applications create --body "$APP_BODY")
+      info "已创建 Access 应用：$APP_DOMAIN"
+    fi
+    ACCESS_APP_ID=$(printf '%s' "$APP_RES" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+    ACCESS_AUD=$(printf '%s' "$APP_RES" | python3 -c 'import json,sys;print(json.load(sys.stdin)["aud"])')
+    save_env
+
+    # 重新渲染 wrangler.toml 写入 ACCESS_TEAM_DOMAIN + ACCESS_AUD 并发布
+    render_wrangler
+    $WRANGLER deploy >/dev/null || die "带 Zero Trust 配置的 wrangler deploy 失败"
+    info "Worker 已启用 Zero Trust JWT 强校验（AUD=${ACCESS_AUD:0:12}…）"
+  fi
+else
+  warn "未启用 Cloudflare Zero Trust（缺少 ACCESS_EMAIL 或 cf CLI），回退旧版 DASH_KEY 口令模式"
+  DASH_KEY=${DASH_KEY:-$(rand_hex 16)}
+fi
+
 say "Cloudflare：secret"
 put_secret() {
   if [ "$DRY_RUN" = 1 ]; then printf '   $ wrangler secret put %s  (值已隐藏)\n' "$1"; return; fi
@@ -222,11 +405,12 @@ put_secret() {
   info "$1 已写入"
 }
 put_secret MASTER_KEY "$MASTER_KEY"
-put_secret DASH_KEY "$DASH_KEY"
-put_secret SUB_TOKEN "$SUB_TOKEN"
 put_secret REPORT_TOKEN "$REPORT_TOKEN"
 put_secret GCP_SA_EMAIL "$SA_EMAIL"
 [ -n "${DUCK_TOKEN:-}" ] && put_secret DUCK_TOKEN "$DUCK_TOKEN"
+if [ -z "${ACCESS_AUD:-}" ] && [ -n "${DASH_KEY:-}" ]; then
+  put_secret DASH_KEY "$DASH_KEY"
+fi
 
 say "GCP：服务账号密钥"
 if [ "$DRY_RUN" = 1 ]; then
@@ -256,8 +440,12 @@ if [ "$DRY_RUN" != 1 ]; then
     write_kv MASTER_KEY "$MASTER_KEY"
     write_kv SNI "$SNI"
     write_kv PANEL_URL "${PANEL_URL:-}"
-    write_kv DASH_KEY "$DASH_KEY"
-    write_kv SUB_TOKEN "$SUB_TOKEN"
+    write_kv ACCESS_TEAM_DOMAIN "${ACCESS_TEAM_DOMAIN:-}"
+    write_kv ACCESS_AUD "${ACCESS_AUD:-}"
+    write_kv ACCESS_APP_ID "${ACCESS_APP_ID:-}"
+    write_kv CF_ACCESS_CLIENT_ID "${CF_ACCESS_CLIENT_ID:-}"
+    write_kv CF_ACCESS_CLIENT_SECRET "${CF_ACCESS_CLIENT_SECRET:-}"
+    [ -n "${DASH_KEY:-}" ] && write_kv DASH_KEY "$DASH_KEY"
     write_kv REPORT_TOKEN "$REPORT_TOKEN"
     write_kv GCP_PROJECT "$GCP_PROJECT"
     write_kv DUCK_TOKEN "${DUCK_TOKEN:-}"
@@ -307,9 +495,13 @@ done
 # ---------- 收尾 ----------
 say "完成"
 if [ -n "${PANEL_URL:-}" ]; then
-  info "面板：$PANEL_URL/?k=$DASH_KEY"
-  info "订阅：$PANEL_URL/sub/$SUB_TOKEN"
-  info "按上面地址访问一次，之后 cookie 记住 30 天"
+  if [ -n "${ACCESS_AUD:-}" ]; then
+    info "面板（Cloudflare Zero Trust）：$PANEL_URL/admin/"
+    info "订阅地址：登录面板后点击「首次签发并获取」，Token 将用 MASTER_KEY 加密存进 KV"
+  else
+    info "面板（旧口令模式）：$PANEL_URL/admin/?k=$DASH_KEY"
+    info "订阅地址：登录面板后点击「首次签发并获取」，Token 将用 MASTER_KEY 加密存进 KV"
+  fi
 fi
-info "主密钥：node/config.sh（已 gitignore，别提交）；节点凭据在面板的「密钥库与轮换」里"
+info "主密钥：node/config.sh（已 gitignore，别提交）；节点凭据与订阅 Token 均在 KV 密文存储"
 [ "$DRY_RUN" = 1 ] && warn "dry-run 结束，没有创建任何资源"

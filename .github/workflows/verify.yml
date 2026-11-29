@@ -16,7 +16,10 @@ jobs:
 
       - name: shell 语法
         run: |
-          for f in setup.sh node/*.sh worker/src/*.sh; do bash -n "$f" && echo "ok  $f"; done
+          for f in setup.sh node/*.sh worker/src/*.sh skill/scripts/*.sh; do
+            [ -f "$f" ] || continue
+            bash -n "$f" && echo "ok  $f"
+          done
 
       - name: python 语法
         run: |
@@ -53,6 +56,8 @@ jobs:
               KV_ID="1" * 32,
               GCP_PROJECT="demo-project",
               PANEL_HOST="panel.example.com",
+              ACCESS_TEAM_DOMAIN="demo.cloudflareaccess.com",
+              ACCESS_AUD="2" * 64,
               NODES_JSON='[{"id":"tw","host":"tw.example.com","instance":"vm-tw","zone":"asia-east1-b"}]',
           )
           subprocess.run(
@@ -67,13 +72,13 @@ jobs:
           for label, cfg in (("模板", tmpl), ("生成结果", gen)):
               if required - set(cfg):
                   sys.exit(f"{label}缺少键：{sorted(required - set(cfg))}")
-          # 模板里注释掉的可选项，生成器可能补上（routes / NODES_JSON）
+          # 模板里注释掉的可选项，生成器可能补上（routes / NODES_JSON / ACCESS_*）
           if set(gen) - set(tmpl) - {"routes"}:
               sys.exit(f"生成器多出模板没有的键：{sorted(set(gen) - set(tmpl) - {'routes'})}")
           if set(tmpl) - set(gen):
               sys.exit(f"生成器漏掉模板里的键：{sorted(set(tmpl) - set(gen))}")
           extra_vars = set(gen["vars"]) - set(tmpl["vars"])
-          if extra_vars - {"NODES_JSON"} or set(tmpl["vars"]) - set(gen["vars"]):
+          if extra_vars - {"NODES_JSON", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD"} or set(tmpl["vars"]) - set(gen["vars"]):
               sys.exit(f"[[vars]] 不一致：多出 {sorted(extra_vars)}")
           print("生成器与模板一致")
           PY

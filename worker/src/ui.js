@@ -159,8 +159,9 @@ function card(n, quota) {
     </article>`;
 }
 
-export function renderPage(state, subUrl, rotateUrl) {
-  const sec = state.secrets || { nodes: {} };
+export function renderPage(state, { auth = {}, rotateUrl = "" } = {}) {
+  const sec = state.secrets || { nodes: {}, sub: {} };
+  const subMeta = sec.sub || {};
   const genCells = state.nodes
     .map((n) => {
       const s = (sec.nodes || {})[n.id] || {};
@@ -170,6 +171,10 @@ export function renderPage(state, subUrl, rotateUrl) {
     })
     .join("");
   const chip = (id, ok, text) => `<span class="pill ${ok ? "ok" : "bad"}" data-chip="${esc(id)}"><i></i><span>${esc(text)}</span></span>`;
+  const authLabel =
+    auth.mode === "access"
+      ? `Zero Trust${auth.identity ? " · " + auth.identity : ""}`
+      : "口令模式";
   const quota = state.quota;
   const totalQuota = state.quotaTotal || quota * state.nodes.length;
   const usedGb = state.total / 1024 ** 3;
@@ -181,6 +186,15 @@ export function renderPage(state, subUrl, rotateUrl) {
   const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   const fmtDate = (d) =>
     `${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  const subPlaceholder = subMeta.issued
+    ? "已使用 MASTER_KEY 加密存库，点击「获取订阅链接」解密显示"
+    : "尚未签发订阅 Token，点击「首次签发并获取」生成并加密存库";
+  const rotUrlBlock = rotateUrl
+    ? `<div class="subrow">
+      <input id="roturl" readonly value="${esc(rotateUrl)}">
+      <button class="btn ghost" id="copyrot">复制轮换链接</button>
+    </div>`
+    : "";
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -196,6 +210,7 @@ export function renderPage(state, subUrl, rotateUrl) {
   <header>
     <div class="brand"><span class="dot"></span>GCP 节点控制台</div>
     <div class="meta">
+      <span class="chip" id="auth-chip">${esc(authLabel)}</span>
       <span class="chip" id="month">${esc(state.month)}</span>
       <button id="refresh">刷新</button>
     </div>
@@ -224,12 +239,22 @@ export function renderPage(state, subUrl, rotateUrl) {
   </section>
 
   <section class="subbox">
-    <h2>订阅地址</h2>
-    <div class="subrow">
-      <input id="suburl" readonly value="${esc(subUrl)}">
-      <button class="btn ghost" id="copysub">复制</button>
-      <a id="import" href="#">导入 Shadowrocket</a>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px">
+      <h2 style="margin-bottom:0">订阅地址</h2>
+      <span class="pill ${subMeta.issued ? "ok" : "wait"}" id="sub-status"><i></i><span>${subMeta.issued ? (subMeta.persisted ? "已加密入库" : "待迁入加密库") : "未签发"}</span></span>
     </div>
+    <div class="subrow">
+      <input id="suburl" readonly value="" placeholder="${esc(subPlaceholder)}">
+      <button class="btn primary ghost" id="fetchsub">${subMeta.issued ? "获取订阅链接" : "首次签发并获取"}</button>
+      <button class="btn ghost" id="copysub" disabled>复制</button>
+      <button class="btn ghost" id="copyclash" disabled>复制 Clash</button>
+      <a id="import" href="#" aria-disabled="true" style="opacity:.5">导入 Shadowrocket</a>
+      <button class="btn ghost" id="resetsub" style="color:#fb7185;border-color:rgba(251,113,133,.3)">重置 Token</button>
+    </div>
+    <p class="tip">
+      订阅 Token 采用<b>首次获取时签发</b>并用 Worker Secret <code>MASTER_KEY</code>（AES-256-GCM）加密存储于 KV <code>sec:sub:v1</code>，不随页面 HTML 明文下发。
+      如需吊销已泄露的订阅地址，点右侧「重置 Token」立即失效旧链接。
+    </p>
     <p class="tip">
       订阅固定包含 ${state.nodes.length * 2} 个入口：每个地区各有「固定名」和「剩余流量名」两条，指向同一台机器。切地区只需要在面板点一下，
       客户端里已经有的节点直接选中即可，<b>不用重新导入订阅</b>；新机器起来后才关旧机器，切换期间不断线。
@@ -250,23 +275,21 @@ export function renderPage(state, subUrl, rotateUrl) {
     <div class="chips" id="sec-chips">
       ${chip("enc", Boolean(sec.encrypted), sec.encrypted ? "加密密钥库已启用" : "密钥库未启用")}
       ${chip("mk", Boolean(sec.masterKey), sec.masterKey ? "主密钥已配置" : "缺少 MASTER_KEY")}
+      ${chip("sub", Boolean(subMeta.persisted), subMeta.persisted ? "订阅 Token 已加密入库" : subMeta.issued ? "订阅 Token 待迁入库" : "订阅 Token 未签发")}
       ${chip("gcp", Boolean(sec.gcpFromStore), sec.gcpFromStore ? "GCP 服务账号在库里" : "GCP 服务账号未入库")}
       ${chip("duck", Boolean(sec.duck), sec.duck ? "DuckDNS 由面板维护" : "DuckDNS 未接管")}
     </div>
     <div class="genrow" id="genrow">${genCells}</div>
-    <div class="subrow">
-      <input id="roturl" readonly value="${esc(rotateUrl)}">
-      <button class="btn ghost" id="copyrot">复制轮换链接</button>
-    </div>
+    ${rotUrlBlock}
     <div class="acts" style="margin-top:12px">
       <button class="btn primary" id="rotlive">轮换运行中的节点</button>
       <button class="btn" id="rotall">全部节点排入轮换</button>
+      <button class="btn ghost" id="syncdns">立即同步 DuckDNS</button>
     </div>
     <p class="tip">
-      节点凭据（UUID、short_id、Reality 公钥）加密存在 KV 里，主密钥只在 Worker secret 中。
+      节点凭据（UUID、short_id、Reality 公钥）与订阅 Token 均以 AES-256-GCM 加密存在 KV 里，主密钥只在 Worker secret 中。
       Reality <b>私钥只存在于节点本地</b>，面板拿不到，因此轮换 = 节点自己重生成密钥对再把公钥报上来。
       轮换后节点 60 秒内自动生效，订阅内容随之切换 —— <b>订阅地址不变，但客户端要刷新一次订阅</b>。
-      链接可直接 GET 触发（需带 <code>?k=</code>）：<code>/api/rotate?k=…&amp;node=tw</code>，<code>node=all</code> 表示全部。
     </p>
     <details class="adv">
       <summary>写入 GCP 服务账号 / DuckDNS token（加密存进 KV，不再用 Worker secret）</summary>
@@ -286,7 +309,8 @@ export function renderPage(state, subUrl, rotateUrl) {
 
 <script>
 var S = ${safeJson(state)};
-var SUB = document.getElementById('suburl').value;
+var SUB = '';
+var CLASH_SUB = '';
 
 function fmt(bytes){
   if(!bytes) return '0 MB';
@@ -308,7 +332,7 @@ function statusInfo(s){
 function toast(msg){
   var t = document.getElementById('toast');
   t.textContent = msg; t.classList.add('show');
-  clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove('show'); }, 2200);
+  clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove('show'); }, 2400);
 }
 function level(p){ return p >= 90 ? 'danger' : (p >= 70 ? 'warn' : ''); }
 function setChip(id, ok, text){
@@ -323,6 +347,21 @@ function b64Utf8(str){
   var bin = '';
   for(var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
+}
+function applySubUrl(url, clashUrl){
+  SUB = url || '';
+  CLASH_SUB = clashUrl || (SUB ? (SUB + '?target=clash') : '');
+  var inp = document.getElementById('suburl');
+  if(inp) inp.value = SUB;
+  var c1 = document.getElementById('copysub');
+  var c2 = document.getElementById('copyclash');
+  var imp = document.getElementById('import');
+  if(c1) c1.disabled = !SUB;
+  if(c2) c2.disabled = !CLASH_SUB;
+  if(imp){
+    imp.setAttribute('aria-disabled', SUB ? 'false' : 'true');
+    imp.style.opacity = SUB ? '1' : '.5';
+  }
 }
 
 function render(s){
@@ -381,8 +420,9 @@ function render(s){
     else { btn.textContent = '切换到这里'; btn.disabled = false; }
   });
 
-  // 同步更新密钥库状态、异常告警和各节点凭据代次
+  // 同步更新密钥库状态、异常告警、订阅签发状态和各节点凭据代次
   var sec = s.secrets || {};
+  var subMeta = sec.sub || {};
   var brokenEl = document.getElementById('sec-broken');
   if(brokenEl){
     brokenEl.textContent = sec.broken || '';
@@ -390,8 +430,25 @@ function render(s){
   }
   setChip('enc', Boolean(sec.encrypted), sec.encrypted ? '加密密钥库已启用' : '密钥库未启用');
   setChip('mk', Boolean(sec.masterKey), sec.masterKey ? '主密钥已配置' : '缺少 MASTER_KEY');
+  setChip('sub', Boolean(subMeta.persisted), subMeta.persisted ? '订阅 Token 已加密入库' : (subMeta.issued ? '订阅 Token 待迁入库' : '订阅 Token 未签发'));
   setChip('gcp', Boolean(sec.gcpFromStore), sec.gcpFromStore ? 'GCP 服务账号在库里' : 'GCP 服务账号未入库');
   setChip('duck', Boolean(sec.duck), sec.duck ? 'DuckDNS 由面板维护' : 'DuckDNS 未接管');
+
+  var subSt = document.getElementById('sub-status');
+  if(subSt){
+    subSt.className = 'pill ' + (subMeta.issued ? 'ok' : 'wait');
+    var ssp = subSt.querySelector('span');
+    if(ssp) ssp.textContent = subMeta.issued ? (subMeta.persisted ? '已加密入库' : '待迁入加密库') : '未签发';
+  }
+  var fbtn = document.getElementById('fetchsub');
+  if(fbtn) fbtn.textContent = subMeta.issued ? '获取订阅链接' : '首次签发并获取';
+  var sinp = document.getElementById('suburl');
+  if(sinp && !SUB){
+    sinp.placeholder = subMeta.issued
+      ? '已使用 MASTER_KEY 加密存库，点击「获取订阅链接」解密显示'
+      : '尚未签发订阅 Token，点击「首次签发并获取」生成并加密存库';
+  }
+
   s.nodes.forEach(function(n){
     var cell = document.querySelector('#genrow [data-gen-id="'+n.id+'"] .v');
     if(!cell) return;
@@ -444,14 +501,14 @@ function pollFast(){
   var n = 0;
   fast = setInterval(async function(){
     n++;
-    try { var r = await fetch('/api/state', {cache:'no-store'}); render(await r.json()); } catch(e){}
+    try { var r = await fetch('/admin/api/state', {cache:'no-store'}); if(r.ok) render(await r.json()); } catch(e){}
     if(n >= 40) { clearInterval(fast); fast = null; }
   }, 3000);
 }
 
 async function refresh(force){
   try {
-    var r = await fetch('/api/state' + (force ? '?force=1' : ''), {cache:'no-store'});
+    var r = await fetch('/admin/api/state' + (force ? '?force=1' : ''), {cache:'no-store'});
     if(!r.ok) throw new Error('HTTP ' + r.status);
     render(await r.json());
   } catch(e){ toast('刷新失败：' + e.message); }
@@ -461,7 +518,7 @@ async function power(id){
   var btn = document.querySelector('.node[data-id="'+id+'"] [data-role="power"]');
   if(btn){ btn.disabled = true; btn.textContent = '下发中…'; }
   try {
-    var r = await fetch('/api/power', {
+    var r = await fetch('/admin/api/power', {
       method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({node:id})
     });
@@ -476,8 +533,32 @@ async function power(id){
   }
 }
 
+async function fetchSubToken(rotate){
+  if(rotate && !confirm('重置订阅 Token？\\n\\n旧订阅地址会立即失效，客户端需要重新导入新地址。')) return;
+  var btn = document.getElementById(rotate ? 'resetsub' : 'fetchsub');
+  if(btn) btn.disabled = true;
+  try {
+    var r = await fetch('/admin/api/sub-token', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({rotate: Boolean(rotate)})
+    });
+    var d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    applySubUrl(d.url, d.clashUrl);
+    if(rotate) toast('已重置并加密存库，旧订阅链接已失效');
+    else if(d.created) toast('首次签发完成，订阅 Token 已 AES-GCM 加密存库');
+    else if(d.migrated) toast('已将旧订阅 Token 加密迁入 KV');
+    else toast('已解密获取订阅地址');
+    refresh(false);
+  } catch(e){
+    toast('获取订阅 Token 失败：' + e.message);
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
 function copy(text, label){
-  if(!text){ toast('该节点尚未回报公钥'); return; }
+  if(!text){ toast('暂无可复制内容'); return; }
   var done = function(){ toast((label || '已复制') ); };
   if(navigator.clipboard && window.isSecureContext){
     navigator.clipboard.writeText(text).then(done, function(){ fallback(); });
@@ -496,13 +577,17 @@ document.querySelectorAll('[data-role="power"]').forEach(function(b){
 document.querySelectorAll('[data-role="copy"]').forEach(function(b){
   b.addEventListener('click', function(){ copy(b.getAttribute('data-link'), '节点链接已复制'); });
 });
+document.getElementById('fetchsub').addEventListener('click', function(){ fetchSubToken(false); });
+document.getElementById('resetsub').addEventListener('click', function(){ fetchSubToken(true); });
 document.getElementById('copysub').addEventListener('click', function(){ copy(SUB, '订阅地址已复制'); });
+document.getElementById('copyclash').addEventListener('click', function(){ copy(CLASH_SUB, 'Clash 订阅地址已复制'); });
 document.getElementById('refresh').addEventListener('click', function(){ refresh(true); });
 document.getElementById('kill').addEventListener('click', function(){
   if(confirm('关闭全部节点？')) power('off');
 });
 document.getElementById('import').addEventListener('click', function(e){
   e.preventDefault();
+  if(!SUB){ toast('请先点击「获取订阅链接」'); return; }
   var b64 = b64Utf8(SUB);
   location.href = 'shadowrocket://add/sub://' + b64 + '?remark=GCP-Proxy';
 });
@@ -511,7 +596,7 @@ async function rotate(ids, label){
   if(!ids.length){ toast('没有运行中的节点'); return; }
   if(!confirm('轮换 ' + label + ' 的 UUID 与 Reality 密钥？\\n\\n节点约 60 秒内自动生效，之后客户端需要刷新订阅才能继续连接。')) return;
   try {
-    var r = await fetch('/api/rotate', {
+    var r = await fetch('/admin/api/rotate', {
       method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({nodes: ids})
     });
@@ -530,13 +615,28 @@ document.getElementById('rotlive').addEventListener('click', function(){
 document.getElementById('rotall').addEventListener('click', function(){
   rotate(S.nodes.map(function(n){ return n.id; }), '全部节点');
 });
-document.getElementById('copyrot').addEventListener('click', function(){
-  copy(document.getElementById('roturl').value, '轮换链接已复制');
+document.getElementById('syncdns').addEventListener('click', async function(){
+  var btn = document.getElementById('syncdns');
+  btn.disabled = true;
+  try {
+    var r = await fetch('/admin/api/dns', {method:'POST'});
+    var d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if(!d.hasToken) toast('尚未配置 DuckDNS token');
+    else toast('DuckDNS 已同步：' + (d.synced && d.synced.length ? d.synced.map(function(x){ return x.node + '=' + x.ip; }).join('、') : '无需更新'));
+  } catch(e){ toast('同步失败：' + e.message); }
+  finally { btn.disabled = false; }
 });
+var copyrotBtn = document.getElementById('copyrot');
+if(copyrotBtn){
+  copyrotBtn.addEventListener('click', function(){
+    copy(document.getElementById('roturl').value, '轮换链接已复制');
+  });
+}
 document.getElementById('saveduck').addEventListener('click', async function(){
   var t = document.getElementById('ducktok').value.trim();
   if(!t){ toast('先填 token'); return; }
-  var r = await fetch('/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'duck',token:t})});
+  var r = await fetch('/admin/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'duck',token:t})});
   var d = await r.json();
   toast(r.ok ? 'DuckDNS token 已加密保存' : ('保存失败：' + (d.error || r.status)));
   if(r.ok) refresh(true);
@@ -544,7 +644,7 @@ document.getElementById('saveduck').addEventListener('click', async function(){
 document.getElementById('savegcp').addEventListener('click', async function(){
   var k = document.getElementById('sajson').value.trim();
   if(!k){ toast('先粘贴服务账号 JSON'); return; }
-  var r = await fetch('/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'gcp',key:k})});
+  var r = await fetch('/admin/api/secret', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'gcp',key:k})});
   var d = await r.json();
   toast(r.ok ? ('服务账号已保存：' + d.gcp) : ('保存失败：' + (d.error || r.status)));
   if(r.ok) refresh(true);
@@ -575,13 +675,38 @@ export function renderLogin(wrong) {
 </style>
 </head>
 <body>
-<form class="login" method="GET" action="/">
+<form class="login" method="GET" action="/admin/">
   <h1>GCP 节点控制台</h1>
   <p>请输入访问口令</p>
   ${wrong ? '<div class="err">口令不正确</div>' : ""}
   <input name="k" type="password" autofocus autocomplete="current-password" placeholder="访问口令">
   <button type="submit">进入</button>
 </form>
+</body>
+</html>`;
+}
+
+export function renderAccessDenied(reason) {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Cloudflare Zero Trust 认证受限</title>
+<style>${STYLE}
+  .login{max-width:440px;margin:16vh auto 0;border:1px solid var(--line);border-radius:18px;padding:26px;background:var(--panel)}
+  .login h1{font-size:16px;font-weight:600;margin-bottom:8px}
+  .login p{font-size:13px;color:var(--muted);line-height:1.7;margin-bottom:12px}
+  .err{color:#fda4af;font-size:12.5px;padding:10px 12px;border-radius:10px;border:1px solid rgba(251,113,133,.32);background:rgba(251,113,133,.10);word-break:break-word}
+</style>
+</head>
+<body>
+<div class="login">
+  <h1>需要 Cloudflare Zero Trust 登录</h1>
+  <p>本控制台已启用 Cloudflare Access 零信任认证，请通过受保护的面板域名访问 <code>/admin/</code> 完成身份验证，不要直接访问未受保护的 <code>workers.dev</code> 入口。</p>
+  <div class="err">${esc(reason || "未提供有效的 Cloudflare Access JWT")}</div>
+</div>
 </body>
 </html>`;
 }

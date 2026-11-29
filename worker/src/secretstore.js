@@ -1,10 +1,16 @@
 // 加密密钥库：Worker secret 里只放一把 AES-256-GCM 主密钥，KV 里存的全是密文。
-// 内容：每个节点的 UUID / short_id / Reality 公钥，GCP 服务账号，DuckDNS token。
+// 内容：每个节点的 UUID / short_id / Reality 公钥，GCP 服务账号，DuckDNS token，以及订阅链接 token。
 // 节点自己生成并保存私钥，Worker 只拿得到公钥 —— 即使 KV 泄露也拿不到能冒充节点的东西。
 //
-// 分成三个区（nodes / gcp / duck）分别落盘：KV 没有 CAS，读改写不同区时不会互相覆盖。
+// 分成四个区（nodes / gcp / duck / sub）分别落盘：KV 没有 CAS，读改写不同区时不会互相覆盖。
 
-const K = { nodes: "sec:nodes:v1", gcp: "sec:gcp:v1", duck: "sec:duck:v1", legacy: "sec:v1" };
+const K = {
+  nodes: "sec:nodes:v1",
+  gcp: "sec:gcp:v1",
+  duck: "sec:duck:v1",
+  sub: "sec:sub:v1",
+  legacy: "sec:v1",
+};
 const te = new TextEncoder();
 const td = new TextDecoder();
 
@@ -81,12 +87,17 @@ export const newSid = () => {
   const b = crypto.getRandomValues(new Uint8Array(4));
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 };
+export const newSubToken = () =>
+  bytesToB64(crypto.getRandomValues(new Uint8Array(24)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
 
 function blank() {
-  return { v: 2, nodes: {}, gcp: null, duck: null, events: [], persistent: false, broken: "" };
+  return { v: 2, nodes: {}, gcp: null, duck: null, sub: null, events: [], persistent: false, broken: "" };
 }
 
-// 老部署的兜底：从 VLESS_* / GCP_SA_* / DUCK_TOKEN 这些 Worker secret 拼一份内存种子
+// 老部署的兜底：从 VLESS_* / GCP_SA_* / DUCK_TOKEN / SUB_TOKEN 这些 Worker secret 拼一份内存种子
 function fromEnv(env, nodes) {
   const st = blank();
   const uuid = env.VLESS_UUID;
@@ -97,6 +108,9 @@ function fromEnv(env, nodes) {
   }
   if (env.GCP_SA_EMAIL && env.GCP_SA_KEY) st.gcp = { email: env.GCP_SA_EMAIL, key: env.GCP_SA_KEY };
   if (env.DUCK_TOKEN) st.duck = { token: env.DUCK_TOKEN };
+  if (env.SUB_TOKEN && String(env.SUB_TOKEN).trim()) {
+    st.sub = { token: String(env.SUB_TOKEN).trim(), issuedAt: 0, fromEnv: true };
+  }
   return st;
 }
 
@@ -118,10 +132,11 @@ export async function loadStore(env, nodes) {
   let foundAny = false;
   const brokenParts = [];
 
-  const [nb, gb, db] = await Promise.all([
+  const [nb, gb, db, sb] = await Promise.all([
     readBlob(env, K.nodes),
     readBlob(env, K.gcp),
     readBlob(env, K.duck),
+    readBlob(env, K.sub),
   ]);
 
   // 按区独立解密：单个分区损坏不会阻断其余分区的读取
@@ -159,6 +174,19 @@ export async function loadStore(env, nodes) {
     } catch (err) {
       console.error("密钥库 duck 区解密失败：", err.message);
       brokenParts.push(`duck: ${err.message}`);
+    }
+  }
+
+  if (sb && sb.ct) {
+    try {
+      const v = await unseal(env, sb);
+      if (v && v.token) {
+        st.sub = { token: String(v.token), issuedAt: Number(v.issuedAt || 0), fromEnv: false };
+      }
+      foundAny = true;
+    } catch (err) {
+      console.error("密钥库 sub 区解密失败：", err.message);
+      brokenParts.push(`sub: ${err.message}`);
     }
   }
 
@@ -234,9 +262,40 @@ export async function saveStore(env, st, parts = ["nodes", "gcp", "duck"]) {
   if (parts.includes("duck")) {
     jobs.push(env.STATE.put(K.duck, JSON.stringify(await seal(env, st.duck || {}))));
   }
+  if (parts.includes("sub")) {
+    const sub = st.sub && st.sub.token ? { token: st.sub.token, issuedAt: Number(st.sub.issuedAt || Date.now()) } : {};
+    jobs.push(env.STATE.put(K.sub, JSON.stringify(await seal(env, sub))));
+  }
   await Promise.all(jobs);
   if (parts.includes("nodes")) st.persistent = true;
   return st;
+}
+
+// 订阅 Token：首次获取时签发并用 MASTER_KEY（AES-256-GCM）加密落盘到 KV sec:sub:v1。
+// - 若 KV 已有密文且 rotate=false，直接返回解密后的现有 Token；
+// - 若 KV 尚无密文但旧部署有 SUB_TOKEN secret 且 rotate=false，顺手加密迁入 KV（避免老客户端断连）；
+// - 若全新部署（无 KV、无旧 secret）或 rotate=true，新签发 24 字节随机 URL-safe Token 并加密存库。
+export async function ensureSubToken(env, st, { rotate = false } = {}) {
+  if (!hasMasterKey(env)) {
+    throw new Error("缺少合法的 MASTER_KEY（先给 Worker 设置 32 字节 MASTER_KEY）");
+  }
+  if (!rotate && st.sub && st.sub.token && !st.sub.fromEnv) {
+    return { token: st.sub.token, issuedAt: Number(st.sub.issuedAt || 0), created: false, migrated: false };
+  }
+  const now = Date.now();
+  if (!rotate && st.sub && st.sub.token && st.sub.fromEnv) {
+    st.sub = { token: st.sub.token, issuedAt: now, fromEnv: false };
+    await saveStore(env, st, ["sub"]);
+    return { token: st.sub.token, issuedAt: now, created: false, migrated: true };
+  }
+  const token = newSubToken();
+  st.sub = { token, issuedAt: now, fromEnv: false };
+  await saveStore(env, st, ["sub"]);
+  return { token, issuedAt: now, created: true, migrated: false };
+}
+
+export function subTokenOf(st) {
+  return (st && st.sub && st.sub.token) || "";
 }
 
 // 订阅要用的是"已经被节点确认过的"凭据；pending 只给节点看

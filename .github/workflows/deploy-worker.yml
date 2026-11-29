@@ -6,10 +6,11 @@ name: deploy-worker
 # 需要先在仓库 Settings 里配好：
 #   Secrets：  CLOUDFLARE_API_TOKEN（Cloudflare API token，权限 Workers Scripts:Edit + Workers KV:Edit）
 #              CF_ACCOUNT_ID、KV_ID
-#   Variables：GCP_PROJECT（必需）、PANEL_HOST / NODES_JSON / QUOTA_GIB / VLESS_SNI（可选）
-# 可选 Secrets（配了才会一并写入 Worker secret）：MASTER_KEY / DASH_KEY / SUB_TOKEN / REPORT_TOKEN
+#   Variables：GCP_PROJECT（必需）、PANEL_HOST / ACCESS_TEAM_DOMAIN / ACCESS_AUD / NODES_JSON / QUOTA_GIB / VLESS_SNI（可选）
+# 可选 Secrets（配了才会一并写入 Worker secret）：MASTER_KEY / REPORT_TOKEN（以及旧口令兼容项 DASH_KEY / SUB_TOKEN）
 #
 # 注意：wrangler deploy 不会删掉已有的 Worker secret，所以这几个只要写过一次就会一直生效。
+#       订阅 Token 在管理界面首次获取时自动签发并用 MASTER_KEY 加密存 KV，无需配置 SUB_TOKEN secret。
 
 on:
   workflow_dispatch:
@@ -31,6 +32,8 @@ jobs:
       KV_ID: ${{ secrets.KV_ID }}
       GCP_PROJECT: ${{ vars.GCP_PROJECT }}
       PANEL_HOST: ${{ vars.PANEL_HOST }}
+      ACCESS_TEAM_DOMAIN: ${{ vars.ACCESS_TEAM_DOMAIN }}
+      ACCESS_AUD: ${{ vars.ACCESS_AUD }}
       NODES_JSON: ${{ vars.NODES_JSON }}
       QUOTA_GIB: ${{ vars.QUOTA_GIB }}
       VLESS_SNI: ${{ vars.VLESS_SNI }}

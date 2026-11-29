@@ -36,6 +36,10 @@ GCP_PROJECT = "<your-gcp-project-id>"
 QUOTA_GIB = "200"                  # 每个地区每月的额度（三个地区各自一份）
 VLESS_SNI = "www.apple.com"        # Reality 伪装的 SNI，别用会被墙的域名
 
+# Cloudflare Zero Trust (Access) 面板鉴权（强烈推荐；两者同时配置后严格只认 Access JWT，禁用 DASH_KEY）
+# ACCESS_TEAM_DOMAIN = "<team>.cloudflareaccess.com"
+# ACCESS_AUD = "<access-application-aud-tag>"
+
 # 节点清单。不写就用 src/index.js 里的示例三地 —— 那三台的域名是占位的，连不上。
 # 自己部署一定要覆盖，格式：
 # NODES_JSON = '''[{"id":"tw","name":"台湾 · 台北","cn":"台湾","fixed":"台湾-台北","flag":"TW","region":"asia-east1","host":"gcp-tw.your-domain.dev","instance":"gcp-tw-proxy","zone":"asia-east1-b"}]'''
@@ -47,8 +51,9 @@ VLESS_SNI = "www.apple.com"        # Reality 伪装的 SNI，别用会被墙的�
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Worker secret 不写在这个文件里，部署后单独推：
-#   npx wrangler secret put MASTER_KEY     # AES-256-GCM 主密钥，唯一的密钥类 secret
-#   npx wrangler secret put DASH_KEY       # 面板口令（?k= 后面的那串）
-#   npx wrangler secret put SUB_TOKEN      # 订阅路径 token
+#   npx wrangler secret put MASTER_KEY     # AES-256-GCM 主密钥（用于加密节点凭据、订阅 Token、GCP SA、DuckDNS）
 #   npx wrangler secret put REPORT_TOKEN   # 节点上报鉴权，同时写进三台实例的 metadata
+# 可选（仅未启用 Cloudflare Zero Trust 时的旧口令兜底）：
+#   npx wrangler secret put DASH_KEY       # 面板口令（启用 Access 后自动失效）
+# 说明：订阅 Token（sec:sub:v1）在管理界面首次获取时自动签发并用 MASTER_KEY 加密存 KV，无需预设 SUB_TOKEN secret。
 # ─────────────────────────────────────────────────────────────────────────────

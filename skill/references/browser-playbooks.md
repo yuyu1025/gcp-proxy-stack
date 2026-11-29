@@ -69,10 +69,15 @@
 
 ---
 
-## Stage 4：Cloudflare 与面板域名
+## Stage 4：Cloudflare 与 Zero Trust 面板域名
 
-1. 优先用 CLI：`npx --yes wrangler@4 login`（会在浏览器打开 OAuth 授权页，请用户点击 **Allow**）。
-2. 如需在网页核对 Account ID 或自定义域名：
+1. 优先用 CLI 完成登录（会在浏览器打开 OAuth 授权页，请用户点击 **Allow**）：
+   - `npx --yes wrangler@4 login`（Workers / KV 部署）
+   - `cf auth login`（Cloudflare Zero Trust Access 管理）
+2. 核对 Zero Trust 组织是否已初始化：
+   - 先用 CLI 检查：`CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID" cf zero-trust organizations list -q`。
+   - 若账号从未开通过 Cloudflare One / Zero Trust（返回空或报错），打开 `https://one.dash.cloudflare.com/` 由用户选择免费的 **Zero Trust Free** 计划并设定团队名称（`<team>.cloudflareaccess.com`），完成后即可全程回到 `cf zero-trust` CLI 操作。
+3. 如需在网页核对 Account ID 或自定义域名：
    - 打开 `https://dash.cloudflare.com/`，进入主页即可从 URL（`https://dash.cloudflare.com/<32位AccountID>/...`）或右侧栏拿到 `CF_ACCOUNT_ID`。
    - **使用自定义域名时**：确认目标根域（例如 `example.com`）已托管在当前 Cloudflare 账号且状态为 `Active`（DNS 由 Cloudflare 接管）。选定子域如 `gcp.example.com` 填入 `PANEL_HOST`，**无需提前手动建 DNS 记录**（`wrangler deploy` 会通过 `custom_domain = true` 自动签证书并建路由）。
    - **无自定义域名时**：确认该账号的 Workers 子域（`*.workers.dev`）已启用（首次在 `Workers & Pages` 页点一次初始化即可），`PANEL_HOST` 留空。

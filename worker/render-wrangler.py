@@ -5,7 +5,9 @@ setup.sh 和 GitHub Actions 的 deploy-worker 都用它，避免两边各维护�
 
 必需：CF_ACCOUNT_ID / KV_ID / GCP_PROJECT
 可选：WORKER_NAME（默认 gcp-proxy-panel）、QUOTA_GIB（200）、VLESS_SNI（www.apple.com）、
-      PANEL_HOST（绑自定义域时填，如 gcp.example.com）、NODES_JSON（节点清单，JSON 数组）
+      PANEL_HOST（绑自定义域时填，如 gcp.example.com）、NODES_JSON（节点清单，JSON 数组）、
+      ACCESS_TEAM_DOMAIN（Cloudflare Zero Trust 域名，如 team.cloudflareaccess.com）、
+      ACCESS_AUD（Cloudflare Access 应用 AUD 标签）
 
 用法：python3 render-wrangler.py [输出路径，默认 ./wrangler.toml]
 """
@@ -35,6 +37,8 @@ def main():
     quota = env("QUOTA_GIB", "200") or "200"
     sni = env("VLESS_SNI") or env("SNI") or "www.apple.com"
     panel_host = env("PANEL_HOST")
+    access_team_domain = env("ACCESS_TEAM_DOMAIN").removeprefix("https://").removeprefix("http://").rstrip("/")
+    access_aud = env("ACCESS_AUD")
 
     nodes_raw = env("NODES_JSON")
     nodes = None
@@ -77,6 +81,10 @@ def main():
         f'QUOTA_GIB = "{quota}"',
         f'VLESS_SNI = "{sni}"',
     ]
+    if access_team_domain:
+        lines.append(f'ACCESS_TEAM_DOMAIN = "{access_team_domain}"')
+    if access_aud:
+        lines.append(f'ACCESS_AUD = "{access_aud}"')
     if nodes:
         lines += ["NODES_JSON = '''", json.dumps(nodes, ensure_ascii=False), "'''"]
     # *.workers.dev 不能作为 custom_domain 路由，仅真正自定义域名才生成 [[routes]]
