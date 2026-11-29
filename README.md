@@ -65,12 +65,15 @@ gcloud compute instances create gcp-tw-proxy \
 
 # 控制台
 cd ../worker
+cp wrangler.example.toml wrangler.toml   # 填 account_id / KV id / GCP_PROJECT / NODES_JSON
 npx wrangler deploy
 npx wrangler secret put MASTER_KEY     # openssl rand -base64 32
 npx wrangler secret put DASH_KEY       # 面板口令
 npx wrangler secret put SUB_TOKEN      # 订阅路径 token
 npx wrangler secret put REPORT_TOKEN   # 与实例 metadata 里的 report-token 一致
 ```
+
+`wrangler.toml` 里是账号 ID、KV ID 和你的域名，所以**不入库**；仓库里只有模板 `worker/wrangler.example.toml`。不想本机存这些值时，用 `worker/render-wrangler.py` 从环境变量生成，或直接用 GitHub Actions 的 `deploy-worker` workflow（值放仓库 secret / variable）。
 
 访问 `https://<你的域名>/?k=<DASH_KEY>`，会写 30 天 cookie。GCP 服务账号和 DuckDNS token 都可以留到面板里填（加密入库）。
 
@@ -124,7 +127,7 @@ npx wrangler secret put REPORT_TOKEN   # 与实例 metadata 里的 report-token 
 
 本仓库对外公开，**仓库里没有任何可用凭据**：UUID、Reality 私钥/公钥、short_id、DuckDNS token、面板口令、订阅 token、服务账号私钥全部在仓库外。历史上曾有旧提交把渲染后的凭据带进过版本库，2026-11-29 已整套轮换作废，之后节点改为「本地生成密钥对 + 面板下发凭据」，渲染出的脚本里也不再含密钥。
 
-生成物一律不入库：`node/startup-script.sh`、`node/test-node.sh`、`node/config.sh`。
+生成物一律不入库：`node/startup-script.sh`、`node/test-node.sh`、`node/config.sh`、`worker/wrangler.toml`。
 
 丢了怎么办：
 
@@ -138,8 +141,9 @@ npx wrangler secret put REPORT_TOKEN   # 与实例 metadata 里的 report-token 
 
 | workflow | 触发 | 做什么 |
 |---|---|---|
-| `verify` | push / PR | `bash -n` + `py_compile`，再扫一遍仓库里有没有明文 UUID / 私钥，有就 fail |
+| `verify` | push / PR | `bash -n` + `py_compile` + esbuild 打包；校验 `wrangler.example.toml` 与生成器一致；扫明文凭据和硬编码的 Cloudflare 资源 ID，命中就 fail |
 | `render-node-scripts` | 手动 | 用 Repository variable `PANEL_URL` 渲染 `startup-script.sh` / `test-node.sh`，作为 artifact 下载 |
+| `deploy-worker` | 手动 | 从仓库 secret / variable 生成 `wrangler.toml` 并部署 Worker，账号 ID 不用进仓库 |
 
 ## 已验证
 

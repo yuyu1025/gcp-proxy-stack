@@ -7,6 +7,9 @@
 !/node/
 !/worker/
 
+# 真实部署配置：账号 ID / KV ID / 自定义域都在里面，只留模板入库
+/worker/wrangler.toml
+
 # 本地凭据：只存在磁盘上，永不推送（模板见 config.example.sh）
 /node/config.sh
 

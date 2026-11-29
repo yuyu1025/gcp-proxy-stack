@@ -64,7 +64,7 @@ POST /api/power {node:"jp"}
 ## 组件
 
 ```
-浏览器 ──▶ gcp.example.com (Worker)
+浏览器 ──▶ <你的域名> (Worker)
                 │  ├─ KV: traffic:YYYY-MM / want / ready:<node>
                 │  ├─ Compute API (SA JWT) → start/stop 三台 VM
                 │  ├─ cron * * * * * → reconcile
@@ -73,7 +73,7 @@ POST /api/power {node:"jp"}
 cron ─────▶ reconcile（收尾切换）+ dnsSync（DuckDNS 跟 GCP 实际 IP）
 ```
 
-- `wrangler.toml`：KV 绑定 `STATE`、`GCP_PROJECT`、`QUOTA_GIB`、cron、自定义域 `gcp.example.com`
+- `wrangler.example.toml`：配置模板（KV 绑定 `STATE`、`GCP_PROJECT`、`QUOTA_GIB`、cron、可选自定义域）；真实 `wrangler.toml` 由 `render-wrangler.py` 生成，**不入库**
 - `src/index.js`：路由、订阅生成、流量存取、切换编排
 - `src/gcp.js`：服务账号 JWT（RS256，WebCrypto）→ OAuth token → Compute API
 - `src/ui.js`：面板 HTML（内联 CSS/JS，无外部依赖）
@@ -114,12 +114,39 @@ curl "https://<面板>/api/rotate?k=<DASH_KEY>&node=all"   # 或 node=tw
 
 ## 部署
 
+真实的 `wrangler.toml` **不进仓库**——里面有 Cloudflare 账号 ID、KV 命名空间 ID 和你的域名。仓库里只有模板 `wrangler.example.toml`。
+
 ```bash
 cd worker
-CLOUDFLARE_ACCOUNT_ID=<cloudflare-account-id> npx wrangler@latest deploy
+cp wrangler.example.toml wrangler.toml     # 把 <尖括号> 占位符换成自己的
+npx wrangler@latest deploy
 ```
 
-KV 命名空间 `STATE` = `<kv-namespace-id>`。
+手上不想存这些 ID 也行，用生成器从环境变量拼出来：
+
+```bash
+CF_ACCOUNT_ID=<账号> KV_ID=<KV> GCP_PROJECT=<项目> \
+  NODES_JSON='[{"id":"tw",...,"host":"gcp-tw.example.com",...}]' \
+  python3 render-wrangler.py            # 写出 wrangler.toml
+npx wrangler@latest deploy
+```
+
+KV 要先建一次（只用一次）：
+
+```bash
+npx wrangler kv namespace create STATE   # 输出里的 id 填进 kv_namespaces[0].id
+```
+
+部署后写 secret（`MASTER_KEY` 必填，其余按需）：
+
+```bash
+npx wrangler secret put MASTER_KEY       # openssl rand -base64 32
+npx wrangler secret put DASH_KEY         # 面板口令
+npx wrangler secret put SUB_TOKEN        # 订阅路径 token
+npx wrangler secret put REPORT_TOKEN     # 与实例 metadata 的 report-token 一致
+```
+
+**走 GitHub Actions 也可以**：`.github/workflows/deploy-worker.yml` 手动触发，配置从仓库 secret / variable 读——`CLOUDFLARE_API_TOKEN`、`CF_ACCOUNT_ID`、`KV_ID`（secrets）+ `GCP_PROJECT`、`PANEL_HOST`、`NODES_JSON`（variables）。这样 fork 的人不需要把任何 ID 提交进仓库。
 
 ## 节点侧
 

@@ -244,47 +244,11 @@ info "KV STATE = ${KV_ID:-<dry-run>}"
 if [ "$DRY_RUN" = 1 ]; then
   info "(dry-run) 生成 wrangler.toml 并 deploy"
 else
-  CF_ACCOUNT_ID="$CF_ACCOUNT_ID" KV_ID="${KV_ID:-}" GCP_PROJECT="$GCP_PROJECT" \
-  QUOTA_GIB="$QUOTA_GIB" SNI="$SNI" PANEL_HOST="${PANEL_HOST:-}" NODES_JSON="$NODES_JSON" \
-  python3 - "$WRANGLER_TOML" <<'PY'
-import json, os, sys
-e = os.environ
-nodes = json.loads(e["NODES_JSON"])
-parts = [
-    'name = "gcp-proxy-panel"',
-    'main = "src/index.js"',
-    'compatibility_date = "2026-11-01"',
-    f'account_id = "{e["CF_ACCOUNT_ID"]}"',
-    'workers_dev = true',
-    '',
-    '[[rules]]',
-    'type = "Text"',
-    'globs = ["**/*.sh"]',
-    'fallthrough = true',
-    '',
-    '[observability]',
-    'enabled = true',
-    '',
-    '[triggers]',
-    'crons = ["* * * * *"]',
-    '',
-    '[[kv_namespaces]]',
-    'binding = "STATE"',
-    f'id = "{e["KV_ID"]}"',
-    '',
-    '[vars]',
-    f'GCP_PROJECT = "{e["GCP_PROJECT"]}"',
-    f'QUOTA_GIB = "{e["QUOTA_GIB"]}"',
-    f'VLESS_SNI = "{e["SNI"]}"',
-    "NODES_JSON = '''",
-    json.dumps(nodes, ensure_ascii=False),
-    "'''",
-]
-if e["PANEL_HOST"]:
-    parts += ['', '[[routes]]', f'pattern = "{e["PANEL_HOST"]}"', 'custom_domain = true']
-open(sys.argv[1], "w").write("\n".join(parts) + "\n")
-PY
-  info "wrangler.toml 已生成"
+  CF_ACCOUNT_ID="$CF_ACCOUNT_ID" KV_ID="$KV_ID" GCP_PROJECT="$GCP_PROJECT" \
+  QUOTA_GIB="$QUOTA_GIB" VLESS_SNI="$SNI" PANEL_HOST="${PANEL_HOST:-}" NODES_JSON="$NODES_JSON" \
+  python3 "$ROOT/worker/render-wrangler.py" "$WRANGLER_TOML" || die "生成 wrangler.toml 失败"
+  chmod 600 "$WRANGLER_TOML" 2>/dev/null || true
+  info "wrangler.toml 已生成（不入库）"
 fi
 
 run $WRANGLER deploy

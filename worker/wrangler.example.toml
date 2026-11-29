@@ -1,0 +1,54 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# 这是模板。真正生效的文件叫 wrangler.toml，不进仓库（.gitignore 已忽略）。
+#
+#   手动：cp wrangler.example.toml wrangler.toml   # 再把下面带 <尖括号> 的占位符换成自己的
+#   自动：仓库根跑 ./setup.sh（建 KV、填这里、部署、写 secret 一条龙）
+#         或者用 GitHub Actions 的 deploy-worker workflow（值从仓库 secret / variable 读）
+#
+# 想放变量、不想放文件里的东西（账号 ID、KV ID 这类）就走环境变量，
+# worker/render-wrangler.py 会按环境变量把这份配置生成出来。
+# ─────────────────────────────────────────────────────────────────────────────
+
+name = "gcp-proxy-panel"          # Worker 名，全局唯一；撞名会顶掉别人的部署，换个前缀
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+account_id = "<cloudflare-account-id>"   # npx wrangler whoami
+workers_dev = true                       # 先用 <name>.<你>.workers.dev 试，绑好域名后可以设 false
+
+# 节点代理脚本（src/agent.sh）以文本模块打进 Worker，由 /agent.sh 下发
+[[rules]]
+type = "Text"
+globs = ["**/*.sh"]
+fallthrough = true
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["* * * * *"]   # 每分钟：收尾滚动切换 + 维护 DuckDNS
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "<kv-namespace-id>"   # npx wrangler kv namespace create STATE
+
+[vars]
+GCP_PROJECT = "<your-gcp-project-id>"
+QUOTA_GIB = "200"                  # 每个地区每月的额度（三个地区各自一份）
+VLESS_SNI = "www.apple.com"        # Reality 伪装的 SNI，别用会被墙的域名
+
+# 节点清单。不写就用 src/index.js 里的示例三地 —— 那三台的域名是占位的，连不上。
+# 自己部署一定要覆盖，格式：
+# NODES_JSON = '''[{"id":"tw","name":"台湾 · 台北","cn":"台湾","fixed":"台湾-台北","flag":"TW","region":"asia-east1","host":"gcp-tw.your-domain.dev","instance":"gcp-tw-proxy","zone":"asia-east1-b"}]'''
+
+# 自定义域名：想用 https://gcp.example.com 访问面板就取消注释
+# [[routes]]
+# pattern = "gcp.example.com"
+# custom_domain = true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Worker secret 不写在这个文件里，部署后单独推：
+#   npx wrangler secret put MASTER_KEY     # AES-256-GCM 主密钥，唯一的密钥类 secret
+#   npx wrangler secret put DASH_KEY       # 面板口令（?k= 后面的那串）
+#   npx wrangler secret put SUB_TOKEN      # 订阅路径 token
+#   npx wrangler secret put REPORT_TOKEN   # 节点上报鉴权，同时写进三台实例的 metadata
+# ─────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,82 @@
+name: deploy-worker
+
+# 手动触发：用仓库里的 secret / variable 生成 wrangler.toml 并部署 Worker。
+# 这样 fork 这个项目的人不需要把账号 ID、KV ID 提交进仓库，也能一条命令部署。
+#
+# 需要先在仓库 Settings 里配好：
+#   Secrets：  CLOUDFLARE_API_TOKEN（Cloudflare API token，权限 Workers Scripts:Edit + Workers KV:Edit）
+#              CF_ACCOUNT_ID、KV_ID
+#   Variables：GCP_PROJECT（必需）、PANEL_HOST / NODES_JSON / QUOTA_GIB / VLESS_SNI（可选）
+# 可选 Secrets（配了才会一并写入 Worker secret）：MASTER_KEY / DASH_KEY / SUB_TOKEN / REPORT_TOKEN
+#
+# 注意：wrangler deploy 不会删掉已有的 Worker secret，所以这几个只要写过一次就会一直生效。
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只生成配置，不部署
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      KV_ID: ${{ secrets.KV_ID }}
+      GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+      PANEL_HOST: ${{ vars.PANEL_HOST }}
+      NODES_JSON: ${{ vars.NODES_JSON }}
+      QUOTA_GIB: ${{ vars.QUOTA_GIB }}
+      VLESS_SNI: ${{ vars.VLESS_SNI }}
+      HAS_WORKER_SECRETS: ${{ secrets.MASTER_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 检查前置配置
+        run: |
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing secrets.CLOUDFLARE_API_TOKEN"
+          [ -n "$CF_ACCOUNT_ID" ] || missing="$missing secrets.CF_ACCOUNT_ID"
+          [ -n "$KV_ID" ] || missing="$missing secrets.KV_ID"
+          [ -n "$GCP_PROJECT" ] || missing="$missing vars.GCP_PROJECT"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少仓库配置：$missing（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+
+      - name: 生成 wrangler.toml
+        working-directory: worker
+        run: python3 render-wrangler.py
+
+      - name: 可选：首次写入 Worker secret
+        if: env.HAS_WORKER_SECRETS == 'true'
+        working-directory: worker
+        env:
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
+          DASH_KEY: ${{ secrets.DASH_KEY }}
+          SUB_TOKEN: ${{ secrets.SUB_TOKEN }}
+          REPORT_TOKEN: ${{ secrets.REPORT_TOKEN }}
+        run: |
+          for name in MASTER_KEY DASH_KEY SUB_TOKEN REPORT_TOKEN; do
+            value=$(printenv "$name" || true)
+            if [ -n "$value" ]; then
+              printf '%s' "$value" | npx --yes wrangler@4 secret put "$name"
+            else
+              echo "跳过 $name（未配置）"
+            fi
+          done
+
+      - name: 部署
+        if: inputs.dry_run == false
+        working-directory: worker
+        run: npx --yes wrangler@4 deploy

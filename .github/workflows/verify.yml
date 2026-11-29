@@ -20,15 +20,67 @@ jobs:
 
       - name: python 语法
         run: |
-          python3 -m py_compile worker/watch.py
+          python3 -m py_compile worker/watch.py worker/render-wrangler.py
           echo "python ok"
 
       - name: Worker 打包检查
         run: npx --yes esbuild@0.25 worker/src/index.js --bundle --format=esm --loader:.sh=text --outfile=/dev/null
 
+      - name: 部署模板可用
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys, tempfile, tomllib, pathlib
+
+          example = pathlib.Path("worker/wrangler.example.toml")
+          if not example.exists():
+              sys.exit("缺少 worker/wrangler.example.toml")
+          tmpl = tomllib.loads(example.read_text(encoding="utf-8"))
+          print("模板可解析，顶层键：", sorted(tmpl))
+
+          # 真实 wrangler.toml 不该入库（本地存在是正常的，只看 git 跟踪）
+          tracked = subprocess.run(
+              ["git", "ls-files", "--error-unmatch", "worker/wrangler.toml"],
+              capture_output=True, text=True,
+          )
+          if tracked.returncode == 0:
+              sys.exit("worker/wrangler.toml 被提交进仓库了（含账号 ID / KV ID），请 git rm --cached")
+
+          # 用假值跑一遍生成器，确认产出的键与模板一致（防止两边漂移）
+          out = pathlib.Path(tempfile.mkdtemp()) / "wrangler.toml"
+          env = dict(
+              os.environ,
+              CF_ACCOUNT_ID="0" * 32,
+              KV_ID="1" * 32,
+              GCP_PROJECT="demo-project",
+              PANEL_HOST="panel.example.com",
+              NODES_JSON='[{"id":"tw","host":"tw.example.com","instance":"vm-tw","zone":"asia-east1-b"}]',
+          )
+          subprocess.run(
+              [sys.executable, "worker/render-wrangler.py", str(out)], env=env, check=True
+          )
+          gen = tomllib.loads(out.read_text(encoding="utf-8"))
+
+          required = {
+              "name", "main", "compatibility_date", "account_id", "workers_dev",
+              "rules", "observability", "triggers", "kv_namespaces", "vars",
+          }
+          for label, cfg in (("模板", tmpl), ("生成结果", gen)):
+              if required - set(cfg):
+                  sys.exit(f"{label}缺少键：{sorted(required - set(cfg))}")
+          # 模板里注释掉的可选项，生成器可能补上（routes / NODES_JSON）
+          if set(gen) - set(tmpl) - {"routes"}:
+              sys.exit(f"生成器多出模板没有的键：{sorted(set(gen) - set(tmpl) - {'routes'})}")
+          if set(tmpl) - set(gen):
+              sys.exit(f"生成器漏掉模板里的键：{sorted(set(tmpl) - set(gen))}")
+          extra_vars = set(gen["vars"]) - set(tmpl["vars"])
+          if extra_vars - {"NODES_JSON"} or set(tmpl["vars"]) - set(gen["vars"]):
+              sys.exit(f"[[vars]] 不一致：多出 {sorted(extra_vars)}")
+          print("生成器与模板一致")
+          PY
+
       - name: 明文凭据扫描
         run: |
-          # 只看已跟踪文件；模板里的占位符是 __XXX__，正常不会命中
+          # 只看已跟踪文件；模板里的占位符是 <尖括号> / __XXX__，正常不会命中
           if git grep -nE \
               '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|BEGIN [A-Z ]*PRIVATE KEY|token=[0-9a-f]{8}-[0-9a-f]{4}' \
               -- . ':(exclude).github' \
@@ -37,3 +89,12 @@ jobs:
             exit 1
           fi
           echo "没有发现明文凭据"
+
+      - name: 资源 ID 泄漏扫描
+        run: |
+          # 账号 ID / KV ID 是 32 位 hex，不该硬编码进仓库（只在 wrangler.toml 里，而它不进库）
+          if git grep -nE '(account_id|^[[:space:]]*id)[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"' -- .; then
+            echo "::error::检测到真实的 account_id / KV id，请改回模板占位符"
+            exit 1
+          fi
+          echo "没有硬编码的 Cloudflare 资源 ID"
