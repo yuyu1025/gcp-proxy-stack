@@ -251,7 +251,8 @@ gcloud compute ssh gcp-tw-proxy --project="$GCP_PROJECT" --zone=asia-east1-b \
 | `/sub/<token>` 返回 `404` | 订阅 Token 尚未首次签发，或刚在面板执行过「轮换订阅」 | 登录 `/admin/` 点击「首次签发并获取 / 获取订阅链接」，或调用 `POST /admin/api/sub-token` 获取最新地址 |
 | `/sub/<token>` 返回 `503 no node credentials yet` | 节点还没跑完开机脚本，或 `PANEL_URL` 无法访问 | IAP SSH 登录节点查 `/var/log/proxy-setup.log` 和 `/var/log/proxy-agent.log`；确认 `PANEL_URL` 正确并重启 `proxy-agent.service` |
 | 订阅里只有 2 条或 4 条，缺部分地区 | 关机冷备节点未开机回报公钥（`hasKey: false`） | 按第 4 节依次 `POST /admin/api/power` 预热缺公钥的节点 |
-| 轮换订阅时提示节点重启告警（`403`） | 旧版 `proxyPowerSwitch` 角色缺少 `compute.instances.reset` 权限 | 执行 `gcloud iam roles update proxyPowerSwitch --project="$GCP_PROJECT" --add-permissions=compute.instances.reset`（节点仍会在 60 秒内由定时任务拉取新密钥） |
+| 轮换订阅时提示节点重启告警（`403`） | 旧版 `proxyPowerSwitch` 角色缺少 `compute.instances.reset` 权限 | 执行 `gcloud iam roles update proxyPowerSwitch --project="$GCP_PROJECT" --add-permissions=compute.instances.reset,compute.zoneOperations.get`（节点仍会在 60 秒内由定时任务拉取新密钥） |
+| 切换节点失败但只显示“仍处于 TERMINATED”未显示精确 GCP 错误码 | 旧版 `proxyPowerSwitch` 角色缺少 `compute.zoneOperations.get` 权限 | 执行 `gcloud iam roles update proxyPowerSwitch --project="$GCP_PROJECT" --add-permissions=compute.zoneOperations.get` |
 | `wrangler deploy` 报 `custom_domain` 错误 | `PANEL_HOST` 指向未托管在当前 Cloudflare 账号的域名 | 确认目标根域已在当前 CF 账号且状态为 Active，或留空改用 `workers.dev` |
 | `/admin/api/dns` 返回 `hasToken: false` 或 DuckDNS 不更新 | 未把 `DUCK_TOKEN` 写入 Worker 密钥库 | 执行第 3 节 `POST /admin/api/secret` 写入 `kind=duck` |
 | Python 脚本请求面板返回 Cloudflare `403` | Cloudflare 拦截默认 `python-urllib` UA | 加上请求头 `User-Agent: curl/8.7.1`（参考 `worker/watch.py`） |

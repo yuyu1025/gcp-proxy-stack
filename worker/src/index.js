@@ -1,4 +1,4 @@
-import { describe, instanceAction, hasCredentials } from "./gcp.js";
+import { describe, instanceAction, describeOperation, hasCredentials } from "./gcp.js";
 import { hasAccessConfig, verifyAccessRequest } from "./access.js";
 import { renderPage, renderLogin, renderAccessDenied } from "./ui.js";
 import { agentSh } from "./agent.js";
@@ -18,6 +18,11 @@ import {
 const GIB = 1024 ** 3;
 const BUSY = ["RUNNING", "STAGING", "PROVISIONING"];
 const PBK_RE = /^[A-Za-z0-9+/_-]{32,64}={0,2}$/;
+const SWITCH_READY_TIMEOUT_MS = 150000;
+const SWITCH_START_TIMEOUT_MS = 300000;
+const SWITCH_RETRY_AFTER_MS = 60000;
+const SWITCH_TERMINATED_FAIL_MS = 30000;
+const RECONCILE_MIN_GAP_MS = 5000;
 
 // 内置示例节点（三地区结构示例）。host 是占位符，直接部署是连不上的 ——
 // 自己部署务必在 wrangler.toml 的 [vars] 里放 NODES_JSON（数组，格式与下面一致），
@@ -327,6 +332,7 @@ async function buildState(env, { force = false } = {}) {
       host: node.host,
       status: st.status,
       ip: st.ip || null,
+      error: st.error || "",
       bytes,
       quota,
       remaining: Math.max(0, quota - bytes),
@@ -344,9 +350,24 @@ async function buildState(env, { force = false } = {}) {
     env.STATE.get("cron:last"),
     env.STATE.get("cron:err"),
   ]);
-  const switching =
-    want && !want.done && want.node !== "off"
-      ? { node: want.node, since: want.since, ready: Boolean(want.ready) }
+  const switching = isSwitchingWant(want)
+    ? {
+        node: want.node,
+        since: Number(want.since || 0),
+        ready: Boolean(want.ready),
+        attempts: Number(want.attempts || 1),
+        op: want.op || "",
+      }
+    : null;
+  const switchError =
+    want && want.state === "failed"
+      ? {
+          node: want.node,
+          since: Number(want.since || 0),
+          at: Number(want.done || 0),
+          code: want.errorCode || "SWITCH_FAILED",
+          message: want.error || "切换失败",
+        }
       : null;
 
   return {
@@ -358,6 +379,7 @@ async function buildState(env, { force = false } = {}) {
     remaining: Math.max(0, totalQuota - total),
     nodes,
     switching,
+    switchError,
     cron: {
       last: Number(cronLast || 0),
       err: cronErr || "",
@@ -388,75 +410,258 @@ async function buildState(env, { force = false } = {}) {
 
 // ---------- 滚动切换 ----------
 
+function isSwitchingWant(want) {
+  if (!want || want.node === "off") return false;
+  if (want.state) return want.state === "switching";
+  return !want.done;
+}
+
+function failedWant(want, errorCode, error, now = Date.now()) {
+  return {
+    ...want,
+    state: "failed",
+    done: now,
+    errorCode: String(errorCode || "SWITCH_FAILED"),
+    error: String(error || "切换失败"),
+  };
+}
+
+async function stopOtherNodes(env, sa, nodes, states, targetId) {
+  const stopErrors = [];
+  await Promise.all(
+    nodes.map(async (n, i) => {
+      if (n.id === targetId || !BUSY.includes(states[i].status)) return;
+      try {
+        await instanceAction(env.GCP_PROJECT, sa, n, "stop");
+        statusCache.delete(n.id);
+      } catch (err) {
+        stopErrors.push(`${n.id}: ${String((err && err.message) || err)}`);
+      }
+    })
+  );
+  return stopErrors;
+}
+
+async function handleNonRunningTarget(env, sa, target, targetState, want, { now, elapsed, allowRetry }) {
+  let opInfo = null;
+  if (want.op) {
+    opInfo = await describeOperation(env.GCP_PROJECT, sa, target.zone, want.op).catch((err) => ({
+      status: "ERROR",
+      unavailable: true,
+      errorCode: "",
+      error: String((err && err.message) || err),
+    }));
+  }
+
+  if (opInfo && !opInfo.unavailable) {
+    if (opInfo.status === "DONE" && opInfo.error) {
+      const next = failedWant(want, opInfo.errorCode, opInfo.error, now);
+      await setWant(env, next);
+      return next;
+    }
+    if (opInfo.status === "PENDING" || opInfo.status === "RUNNING") {
+      if (elapsed > SWITCH_START_TIMEOUT_MS) {
+        const next = failedWant(want, "START_TIMEOUT", "目标节点启动超时（超过 5 分钟仍未进入 RUNNING）", now);
+        await setWant(env, next);
+        return next;
+      }
+      return null;
+    }
+  }
+
+  if (targetState.status === "MISSING" || targetState.status === "ERROR") {
+    const msg =
+      targetState.status === "MISSING"
+        ? `GCP 实例 ${target.instance}（${target.zone}）不存在`
+        : `读取 GCP 实例状态失败：${targetState.error || "ERROR"}`;
+    const next = failedWant(want, targetState.status, msg, now);
+    await setWant(env, next);
+    return next;
+  }
+
+  if (elapsed > SWITCH_START_TIMEOUT_MS) {
+    const next = failedWant(want, "START_TIMEOUT", "目标节点启动超时（超过 5 分钟仍未进入 RUNNING）", now);
+    await setWant(env, next);
+    return next;
+  }
+
+  if (targetState.status !== "TERMINATED") return null;
+
+  const opAge = now - Number(want.opAt || want.since || now);
+  const attempts = Number(want.attempts || (want.retried ? 2 : 1));
+  if (attempts >= 2 && opAge > SWITCH_TERMINATED_FAIL_MS) {
+    const msg =
+      opInfo && opInfo.status === "FORBIDDEN"
+        ? `目标节点未能启动（实例仍处于 TERMINATED），可能是 GCP 可用区 ${target.zone} 资源不足；请给服务账号补充 compute.zoneOperations.get 权限以获取精确错误码`
+        : `目标节点多次尝试启动后仍处于 TERMINATED，可能是 GCP 可用区 ${target.zone} 资源不足或实例异常`;
+    const next = failedWant(want, "START_FAILED", msg, now);
+    await setWant(env, next);
+    return next;
+  }
+
+  if (!allowRetry || attempts >= 2 || opAge <= SWITCH_RETRY_AFTER_MS) return null;
+
+  try {
+    const opRes = await instanceAction(env.GCP_PROJECT, sa, target, "start");
+    statusCache.delete(target.id);
+    if (!opRes.ok) {
+      const next = failedWant(want, opRes.errorCode, opRes.error, now);
+      await setWant(env, next);
+      return next;
+    }
+    await setWant(env, {
+      ...want,
+      state: "switching",
+      op: opRes.op || want.op || "",
+      opAt: now,
+      attempts: attempts + 1,
+      retried: true,
+    });
+  } catch (err) {
+    const next = failedWant(want, "START_API_ERROR", String((err && err.message) || err), now);
+    await setWant(env, next);
+    return next;
+  }
+  return null;
+}
+
+let reconcileInFlight = null;
+
 // 目标机 RUNNING + 收到就绪回报（或超时兜底）之后，才去关旧机；切换期间两台同时在跑
-async function reconcile(env, { force = false, store = null } = {}) {
+async function reconcile(env, opts = {}) {
+  if (reconcileInFlight && !opts.force) return reconcileInFlight;
+  const task = reconcileImpl(env, opts).finally(() => {
+    if (reconcileInFlight === task) reconcileInFlight = null;
+  });
+  reconcileInFlight = task;
+  return task;
+}
+
+async function reconcileImpl(env, { force = false, store = null, allowRetry = false, readyNode = "" } = {}) {
   const want = await readWant(env);
-  if (!want || want.done) return null;
+  if (!isSwitchingWant(want)) return null;
 
   if (!force) {
     const last = Number(await env.STATE.get("reconcileAt")) || 0;
-    if (Date.now() - last < 8000) return null;
+    if (Date.now() - last < RECONCILE_MIN_GAP_MS) return null;
     await env.STATE.put("reconcileAt", String(Date.now()));
   }
 
   const nodes = nodesOf(env);
-  const target = nodes.find((n) => n.id === want.node);
-  if (!target) return null;
+  const idx = nodes.findIndex((n) => n.id === want.node);
+  if (idx < 0) {
+    const failed = failedWant(want, "UNKNOWN_NODE", "目标节点已不在当前配置中");
+    await setWant(env, failed);
+    return failed;
+  }
+  const target = nodes[idx];
 
   const st = store || (await loadStore(env, nodes));
-  const states = await Promise.all(nodes.map((n) => nodeStatus(env, st, n, true)));
-  const idx = nodes.findIndex((n) => n.id === want.node);
-  const elapsed = Date.now() - want.since;
-
-  if (states[idx].status !== "RUNNING") {
-    if (elapsed > 180000 && !want.retried) {
-      want.retried = true;
-      await setWant(env, want);
-      await instanceAction(env.GCP_PROJECT, saOf(env, st), target, "start").catch(() => null);
-    }
-    return null;
+  const sa = saOf(env, st);
+  if (!hasCredentials(sa)) {
+    const failed = failedWant(want, "NO_GCP_CREDENTIALS", "未配置 GCP 服务账号，无法完成切换");
+    await setWant(env, failed);
+    return failed;
   }
 
-  const readyAt = Number(await env.STATE.get(`ready:${target.id}`)) || 0;
-  const readyOk = want.ready === true || readyAt >= want.since;
-  if (!readyOk && elapsed < 150000) return null; // 新节点还在开机，旧节点继续服务
+  const states = await Promise.all(nodes.map((n) => nodeStatus(env, st, n, true)));
+  const now = Date.now();
+  const elapsed = now - Number(want.since || now);
 
-  const stops = [];
-  nodes.forEach((n, i) => {
-    if (n.id === target.id) return;
-    if (BUSY.includes(states[i].status)) {
-      stops.push(instanceAction(env.GCP_PROJECT, saOf(env, st), n, "stop").catch(() => null));
-    }
+  if (states[idx].status !== "RUNNING") {
+    return handleNonRunningTarget(env, sa, target, states[idx], want, { now, elapsed, allowRetry });
+  }
+
+  const readyAt = readyNode === target.id ? now : Number(await env.STATE.get(`ready:${target.id}`)) || 0;
+  const readyOk = want.ready === true || readyAt >= Number(want.since || 0);
+  if (!readyOk && elapsed < SWITCH_READY_TIMEOUT_MS) return null; // 新节点还在开机，旧节点继续服务
+
+  const stopErrors = await stopOtherNodes(env, sa, nodes, states, target.id);
+  const doneWant = {
+    ...want,
+    state: "done",
+    done: now,
+    ready: readyOk,
+    error: "",
+    errorCode: "",
+    ...(stopErrors.length ? { stopErrors } : {}),
+  };
+  await setWant(env, doneWant);
+  if (stopErrors.length) console.error("stop old nodes failed:", stopErrors.join("; "));
+  return doneWant;
+}
+
+async function cancelSwitch(env) {
+  const want = await readWant(env);
+  if (!want) return;
+  await setWant(env, {
+    ...want,
+    state: "cancelled",
+    done: Date.now(),
+    error: "",
+    errorCode: "",
   });
-  await Promise.all(stops);
-
-  want.done = Date.now();
-  await setWant(env, want);
-  return want;
 }
 
 async function powerTo(env, target) {
   const nodes = nodesOf(env);
   const st = await loadStore(env, nodes);
   const sa = saOf(env, st);
+  const now = Date.now();
+
   if (target === "off") {
     const states = await Promise.all(nodes.map((n) => nodeStatus(env, st, n, true)));
-    await Promise.all(
-      nodes.map((n, i) => (BUSY.includes(states[i].status) ? instanceAction(env.GCP_PROJECT, sa, n, "stop").catch(() => null) : null))
-    );
-    await setWant(env, { node: "off", since: Date.now(), done: Date.now() });
+    await stopOtherNodes(env, sa, nodes, states, "");
+    await setWant(env, { node: "off", state: "done", since: now, done: now, error: "", errorCode: "" });
     return;
   }
 
   const node = nodes.find((n) => n.id === target);
   if (!node) throw new Error("unknown node");
   const st2 = await nodeStatus(env, st, node, true);
+  if (st2.status === "MISSING" || st2.status === "ERROR") {
+    const msg =
+      st2.status === "MISSING"
+        ? `GCP 实例 ${node.instance}（${node.zone}）不存在`
+        : `读取 GCP 实例状态失败：${st2.error || "ERROR"}`;
+    await setWant(env, failedWant({ node: target, since: now, ready: false, attempts: 0 }, st2.status, msg, now));
+    throw new Error(msg);
+  }
+
   const isRunning = st2.status === "RUNNING";
   const isBusy = BUSY.includes(st2.status);
+  let opName = "";
+
+  if (!isBusy) {
+    let opRes;
+    try {
+      opRes = await instanceAction(env.GCP_PROJECT, sa, node, "start");
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      await setWant(env, failedWant({ node: target, since: now, ready: false, attempts: 1 }, "START_API_ERROR", msg, now));
+      throw err;
+    }
+    statusCache.delete(node.id);
+    if (!opRes.ok) {
+      await setWant(env, failedWant({ node: target, since: now, ready: false, op: opRes.op, attempts: 1 }, opRes.errorCode, opRes.error, now));
+      throw new Error(opRes.error);
+    }
+    opName = opRes.op || "";
+  }
 
   // 仅当目标机已经处于 RUNNING 才视为就绪；PROVISIONING/STAGING 仍需等 /api/ready
-  await setWant(env, { node: target, since: Date.now(), done: 0, ready: isRunning });
-  if (!isBusy) await instanceAction(env.GCP_PROJECT, sa, node, "start");
+  await setWant(env, {
+    node: target,
+    state: "switching",
+    since: now,
+    done: 0,
+    ready: isRunning,
+    op: opName,
+    opAt: now,
+    attempts: isBusy ? 0 : 1,
+    error: "",
+    errorCode: "",
+  });
   if (isRunning) await reconcile(env, { force: true, store: st });
 }
 
@@ -565,7 +770,7 @@ async function handleReport(request, env) {
   return json({ ok: true, node: node.id, month, bytes: next.b });
 }
 
-async function handleReady(request, env) {
+async function handleReady(request, env, ctx) {
   if (!safeEqual(bearer(request), env.REPORT_TOKEN)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
@@ -578,6 +783,11 @@ async function handleReady(request, env) {
   const node = nodesOf(env).find((n) => n.id === body.node);
   if (!node) return json({ ok: false, error: "unknown node" }, 400);
   await env.STATE.put(`ready:${node.id}`, String(Date.now()));
+  if (ctx) {
+    ctx.waitUntil(
+      reconcile(env, { force: true, readyNode: node.id }).catch((err) => console.error("reconcile on ready:", err))
+    );
+  }
   return json({ ok: true, node: node.id });
 }
 
@@ -751,17 +961,24 @@ async function handleSecret(request, env) {
 }
 
 async function handlePower(request, env) {
-  const store = await loadStore(env, nodesOf(env));
-  if (!hasCredentials(saOf(env, store))) {
-    return json({ ok: false, error: "未配置 GCP 服务账号" }, 503);
-  }
-
   let body;
   try {
     body = await request.json();
   } catch {
     return json({ ok: false, error: "bad json" }, 400);
   }
+
+  const action = String(body.action || "");
+  if (action === "cancel" || action === "dismiss") {
+    await cancelSwitch(env);
+    return json(await buildState(env, { force: true }));
+  }
+
+  const store = await loadStore(env, nodesOf(env));
+  if (!hasCredentials(saOf(env, store))) {
+    return json({ ok: false, error: "未配置 GCP 服务账号" }, 503);
+  }
+
   const target = String(body.node || "");
   if (target !== "off" && !nodesOf(env).some((n) => n.id === target)) {
     return json({ ok: false, error: "unknown node" }, 400);
@@ -846,7 +1063,7 @@ async function handleRequest(request, env, ctx) {
   }
 
   if (path === "/api/report" && request.method === "POST") return handleReport(request, env);
-  if (path === "/api/ready" && request.method === "POST") return handleReady(request, env);
+  if (path === "/api/ready" && request.method === "POST") return handleReady(request, env, ctx);
   if (path === "/api/node/config") return handleNodeConfig(request, env);
   if (path === "/api/node/ack" && request.method === "POST") return handleNodeAck(request, env);
 
@@ -889,7 +1106,9 @@ async function handleRequest(request, env, ctx) {
 
   if (adminPath === "/api/state" && request.method === "GET") {
     const state = await buildState(env, { force: url.searchParams.get("force") === "1" });
-    if (state.switching && ctx) ctx.waitUntil(reconcile(env).catch(() => null));
+    if (state.switching && ctx) {
+      ctx.waitUntil(reconcile(env, { allowRetry: false }).catch((err) => console.error("reconcile:", err)));
+    }
     return json(state, 200, cookieHeader ? { "set-cookie": cookieHeader } : {});
   }
 
@@ -956,7 +1175,7 @@ export default {
     try {
       await env.STATE.put("cron:last", String(Date.now()));
       const store = await loadStore(env, nodesOf(env));
-      await reconcile(env, { store });
+      await reconcile(env, { store, allowRetry: true });
       await dnsSync(env, store, { force: false });
       await env.STATE.put("cron:err", "");
     } catch (err) {

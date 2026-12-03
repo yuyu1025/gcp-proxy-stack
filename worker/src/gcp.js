@@ -77,13 +77,71 @@ function instanceUrl(project, node) {
   return `https://compute.googleapis.com/compute/v1/projects/${project}/zones/${node.zone}/instances/${node.instance}`;
 }
 
+function zoneOperationUrl(project, zone, opName) {
+  return `https://compute.googleapis.com/compute/v1/projects/${project}/zones/${zone}/operations/${encodeURIComponent(opName)}`;
+}
+
+function parseOperationError(op, zone) {
+  const first = op && op.error && Array.isArray(op.error.errors) ? op.error.errors[0] : null;
+  if (first) {
+    const code = String(first.code || op.httpErrorMessage || "OPERATION_FAILED");
+    const rawMsg = String(first.message || op.httpErrorMessage || "").trim();
+    const details = Array.isArray(first.errorDetails) ? first.errorDetails : [];
+    const info = details.find((d) => d && d.errorInfo && d.errorInfo.metadatas);
+    const vmType = String((info && info.errorInfo.metadatas.vmType) || "").trim();
+    const errZone = String((info && info.errorInfo.metadatas.zone) || zone || "").trim();
+
+    if (code === "ZONE_RESOURCE_POOL_EXHAUSTED" || code === "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS") {
+      const targetDesc = errZone
+        ? `可用区 ${errZone}${vmType ? ` 的 ${vmType}` : ""}`
+        : vmType
+          ? `机型 ${vmType}`
+          : "目标可用区";
+      return {
+        errorCode: code,
+        error: `GCP ${targetDesc} 资源池已耗尽（${code}），请稍后重试、切换其他节点，或更换机型/可用区`,
+      };
+    }
+    if (code === "QUOTA_EXCEEDED") {
+      return {
+        errorCode: code,
+        error: `GCP 配额不足（${code}）${rawMsg ? `：${rawMsg.slice(0, 180)}` : ""}`,
+      };
+    }
+    return {
+      errorCode: code,
+      error: `${code}${rawMsg ? `：${rawMsg.slice(0, 180)}` : ""}`,
+    };
+  }
+  if (op && Number(op.httpErrorStatusCode) >= 400) {
+    const code = String(op.httpErrorMessage || `HTTP_${op.httpErrorStatusCode}`);
+    return {
+      errorCode: code,
+      error: `GCP 操作失败（HTTP ${op.httpErrorStatusCode}${op.httpErrorMessage ? ` ${op.httpErrorMessage}` : ""}）`,
+    };
+  }
+  return { errorCode: "", error: "" };
+}
+
+function parseApiError(text, fallback) {
+  try {
+    const j = JSON.parse(text);
+    const e = j && j.error;
+    if (e && e.message) return String(e.message).slice(0, 200);
+  } catch {}
+  return String(text || fallback || "").slice(0, 180);
+}
+
 export async function describe(project, sa, node) {
   const token = await accessToken(sa);
   const res = await fetch(instanceUrl(project, node), {
     headers: { authorization: `Bearer ${token}` },
   });
   if (res.status === 404) return { status: "MISSING", ip: null };
-  if (!res.ok) throw new Error(`describe ${node.instance}: ${res.status}`);
+  if (!res.ok) {
+    const msg = parseApiError(await res.text(), `HTTP ${res.status}`);
+    throw new Error(`describe ${node.instance}: ${res.status} ${msg}`);
+  }
   const j = await res.json();
   const nic = j.networkInterfaces && j.networkInterfaces[0];
   const ip = nic && nic.accessConfigs && nic.accessConfigs[0] && nic.accessConfigs[0].natIP;
@@ -96,10 +154,51 @@ export async function instanceAction(project, sa, node, op) {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-length": "0" },
   });
+  const text = await res.text();
   if (!res.ok) {
-    throw new Error(`${op} ${node.instance}: ${res.status} ${(await res.text()).slice(0, 160)}`);
+    throw new Error(`${op} ${node.instance}: ${res.status} ${parseApiError(text, res.statusText)}`);
   }
-  return true;
+  let j = null;
+  try {
+    j = text ? JSON.parse(text) : null;
+  } catch {}
+  const parsed = parseOperationError(j, node.zone);
+  return {
+    ok: !parsed.error,
+    op: String((j && j.name) || ""),
+    status: String((j && j.status) || ""),
+    errorCode: parsed.errorCode,
+    error: parsed.error,
+  };
+}
+
+export async function describeOperation(project, sa, zone, opName) {
+  if (!zone || !opName) {
+    return { status: "UNKNOWN", unavailable: true, errorCode: "", error: "" };
+  }
+  const token = await accessToken(sa);
+  const res = await fetch(zoneOperationUrl(project, zone, opName), {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (res.status === 403) {
+    return { status: "FORBIDDEN", unavailable: true, errorCode: "", error: "" };
+  }
+  if (res.status === 404) {
+    return { status: "MISSING", unavailable: true, errorCode: "", error: "" };
+  }
+  if (!res.ok) {
+    const msg = parseApiError(await res.text(), `HTTP ${res.status}`);
+    throw new Error(`operation ${opName}: ${res.status} ${msg}`);
+  }
+  const j = await res.json();
+  const parsed = parseOperationError(j, zone);
+  return {
+    status: String(j.status || "UNKNOWN"),
+    unavailable: false,
+    httpErrorStatusCode: Number(j.httpErrorStatusCode || 0),
+    errorCode: parsed.errorCode,
+    error: parsed.error,
+  };
 }
 
 export function hasCredentials(sa) {

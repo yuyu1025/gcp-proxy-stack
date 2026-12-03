@@ -24,10 +24,15 @@ const STYLE = `
   .meta button:hover{border-color:rgba(255,255,255,.2);background:rgba(255,255,255,.08)}
 
   .banner{display:flex;align-items:center;gap:10px;margin:-8px 0 22px;padding:11px 15px;border-radius:12px;
-    border:1px solid rgba(251,191,36,.28);background:rgba(251,191,36,.08);color:#fcd34d;font-size:13px}
+    border:1px solid rgba(251,191,36,.28);background:rgba(251,191,36,.08);color:#fcd34d;font-size:13px;line-height:1.5}
   .banner.err{border-color:rgba(251,113,133,.32);background:rgba(251,113,133,.10);color:#fda4af;margin:0 0 14px}
+  #banner.err{margin:-8px 0 22px}
   .banner[hidden]{display:none}
   .banner b{color:#fde68a;font-weight:600}
+  .banner.err b{color:#fecdd3}
+  .banner .bmsg{flex:1;min-width:0;word-break:break-word}
+  .banner .bact{margin-left:auto;flex:none;border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer;opacity:.88;transition:.18s}
+  .banner .bact:hover{opacity:1;background:rgba(255,255,255,.08)}
   .banner .spin{width:12px;height:12px;border-radius:50%;border:2px solid rgba(251,191,36,.3);border-top-color:#fbbf24;animation:sp .8s linear infinite;flex:none}
   @keyframes sp{to{transform:rotate(360deg)}}
 
@@ -291,7 +296,7 @@ export function renderPage(state, { auth = {} } = {}) {
         <textarea id="sajson" rows="4" placeholder='粘贴 GCP 服务账号 JSON（含 client_email 与 private_key）'></textarea>
         <button class="btn ghost" id="savegcp">保存</button>
       </div>
-      <p class="tip">服务账号只需要自定义角色里的 <code>compute.instances.get / start / stop / reset</code> 权限。</p>
+      <p class="tip">服务账号只需要自定义角色里的 <code>compute.instances.get / start / stop / reset</code> 与 <code>compute.zoneOperations.get</code> 权限。</p>
     </details>
   </section>
 </div>
@@ -379,6 +384,7 @@ function render(s){
     var si = statusInfo(n.status);
     var pill = el.querySelector('[data-role="pill"]');
     pill.className = 'pill ' + si[0];
+    pill.title = n.error || '';
     el.querySelector('[data-role="statustext"]').textContent = si[1];
     el.classList.toggle('on', n.status === 'RUNNING');
 
@@ -459,24 +465,62 @@ function render(s){
   document.getElementById('updated').textContent = lastTs ? ago(lastTs) : '等待上报';
 
   var banner = document.getElementById('banner');
+  function findNode(id){
+    for(var i=0;i<s.nodes.length;i++){ if(s.nodes[i].id === id) return s.nodes[i]; }
+    return null;
+  }
   if(s.switching){
-    var t = null;
-    for(var i=0;i<s.nodes.length;i++){ if(s.nodes[i].id === s.switching.node) t = s.nodes[i]; }
+    var t = findNode(s.switching.node);
+    var elapsedSec = Math.max(0, Math.floor((Date.now() - (s.switching.since || Date.now())) / 1000));
     var txt = (t && t.status === 'RUNNING')
-      ? '新节点已就绪，正在关闭旧节点…'
-      : '新节点启动中（约 40 秒），旧节点继续服务，不断线';
+      ? ('新节点已启动，等待就绪回报后关闭旧节点（已等待 ' + elapsedSec + 's）')
+      : ('新节点启动中（已等待 ' + elapsedSec + 's），旧节点继续服务，不断线');
+    banner.className = 'banner';
     banner.hidden = false;
     banner.textContent = '';
     var sp = document.createElement('span');
     sp.className = 'spin';
+    var msg = document.createElement('span');
+    msg.className = 'bmsg';
     var b = document.createElement('b');
     b.textContent = '正在切换到 ' + (t ? t.name : s.switching.node);
+    msg.appendChild(b);
+    msg.appendChild(document.createTextNode(' ' + txt));
+    var cancelBtn = document.createElement('button');
+    cancelBtn.className = 'bact';
+    cancelBtn.textContent = '取消切换';
+    cancelBtn.addEventListener('click', function(){ cancelSwitch('cancel'); });
     banner.appendChild(sp);
-    banner.appendChild(b);
-    banner.appendChild(document.createTextNode(' ' + txt));
+    banner.appendChild(msg);
+    banner.appendChild(cancelBtn);
+  } else if(s.switchError){
+    var ft = findNode(s.switchError.node);
+    banner.className = 'banner err';
+    banner.hidden = false;
+    banner.textContent = '';
+    var emsg = document.createElement('span');
+    emsg.className = 'bmsg';
+    var eb = document.createElement('b');
+    eb.textContent = '切换到 ' + (ft ? ft.name : s.switchError.node) + ' 失败：';
+    emsg.appendChild(eb);
+    emsg.appendChild(document.createTextNode(s.switchError.message || s.switchError.code || '未知错误'));
+    var closeBtn = document.createElement('button');
+    closeBtn.className = 'bact';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', function(){ cancelSwitch('dismiss'); });
+    banner.appendChild(emsg);
+    banner.appendChild(closeBtn);
   } else {
+    banner.className = 'banner';
     banner.hidden = true;
   }
+}
+function isTransitioning(s){
+  if(!s) return false;
+  if(s.switching) return true;
+  return (s.nodes || []).some(function(n){
+    return n.status === 'PROVISIONING' || n.status === 'STAGING' || n.status === 'STOPPING';
+  });
 }
 function ago(ts){
   var m = Math.round((Date.now() - ts)/60000);
@@ -491,9 +535,31 @@ function pollFast(){
   var n = 0;
   fast = setInterval(async function(){
     n++;
-    try { var r = await fetch('/admin/api/state', {cache:'no-store'}); if(r.ok) render(await r.json()); } catch(e){}
-    if(n >= 40) { clearInterval(fast); fast = null; }
+    try {
+      var r = await fetch('/admin/api/state', {cache:'no-store'});
+      if(r.ok){
+        var d = await r.json();
+        render(d);
+        if(!isTransitioning(d)){ clearInterval(fast); fast = null; return; }
+      }
+    } catch(e){}
+    if(n >= 120) { clearInterval(fast); fast = null; }
   }, 3000);
+}
+
+async function cancelSwitch(action){
+  try {
+    var r = await fetch('/admin/api/power', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({action: action || 'cancel'})
+    });
+    var d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    render(d);
+    if(action === 'cancel') toast('已取消切换');
+  } catch(e){
+    toast('操作失败：' + e.message);
+  }
 }
 
 async function refresh(force){
@@ -623,6 +689,7 @@ document.getElementById('savegcp').addEventListener('click', async function(){
 });
 
 render(S);
+if(isTransitioning(S)) pollFast();
 setInterval(function(){ refresh(false); }, 15000);
 </script>
 </body>

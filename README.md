@@ -135,11 +135,11 @@ gcloud compute firewall-rules create proxy-443 --project="$GCP_PROJECT" \
 gcloud compute firewall-rules create proxy-ssh-iap --project="$GCP_PROJECT" \
   --direction=INGRESS --action=ALLOW --rules=tcp:22 --source-ranges=35.235.240.0/20
 
-# 创建仅含 get/start/stop/reset 权限的自定义角色与服务账号
+# 创建仅含 get/start/stop/reset 与 zoneOperations.get 权限的自定义角色与服务账号
 gcloud iam service-accounts create cf-proxy-panel --project="$GCP_PROJECT" --display-name="CF proxy panel"
 gcloud iam roles create proxyPowerSwitch --project="$GCP_PROJECT" \
   --title="Proxy power switch" \
-  --permissions=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.reset
+  --permissions=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.reset,compute.zoneOperations.get
 gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="projects/${GCP_PROJECT}/roles/proxyPowerSwitch" --condition=None
@@ -231,7 +231,7 @@ Fork 后在仓库 `Settings → Secrets and variables → Actions` 配置以下�
 | 节点 UUID / `short_id` / REALITY 公钥 | KV `sec:nodes:v1`（密文） | 两阶段提交；四分区隔离（`nodes` / `sub` / `gcp` / `duck`）防并发覆盖 |
 | 订阅链接 Token | KV `sec:sub:v1`（密文） | **首次获取懒签发**，不随 HTML 下发；「轮换订阅」联动全部节点换新 |
 | REALITY 私钥 | 仅节点 `/etc/sing-box/reality.key`（`600`） | **永不离开节点**，由 `sing-box generate reality-keypair` 本地生成 |
-| GCP 服务账号 / DuckDNS Token | KV `sec:gcp:v1`、`sec:duck:v1`（密文） | 面板粘贴加密入库；GCP SA 仅绑 `proxyPowerSwitch`（`get/start/stop/reset`） |
+| GCP 服务账号 / DuckDNS Token | KV `sec:gcp:v1`、`sec:duck:v1`（密文） | 面板粘贴加密入库；GCP SA 仅绑 `proxyPowerSwitch`（`get/start/stop/reset` + `zoneOperations.get`） |
 | 面板访问鉴权 | Cloudflare Zero Trust + Worker RS256 验签 | `<host>/admin/*` 单应用保护；CLI 使用独立 Service Token |
 
 > 注意：不要用 OpenSSL / Python 手算 X25519 公钥（实测会导致 REALITY 握手失败），一律由节点 `sing-box` 生成。
